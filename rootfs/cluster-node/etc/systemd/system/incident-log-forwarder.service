@@ -1,0 +1,14 @@
+[Unit]
+Description=Forward application events to VictoriaLogs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=PYTHONPATH=/opt/incident-lab
+Environment=LOG_PATTERNS=/var/log/pods/incident-lab_*/*/*.log
+ExecStart=/usr/bin/python3 -m lab.log_forwarder
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

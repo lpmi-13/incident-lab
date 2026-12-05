@@ -1,0 +1,15 @@
+[Unit]
+Description=Forward edge events to VictoriaLogs
+After=network-online.target nginx.service incident-diagnostics.service
+Wants=network-online.target
+
+[Service]
+Environment=PYTHONPATH=/opt/incident-lab
+Environment=LOG_HOST=edge-01
+Environment=LOG_PATTERNS=/var/log/nginx/access.log:/var/log/incident-lab/diagnostics.jsonl
+ExecStart=/usr/bin/python3 -m lab.log_forwarder
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

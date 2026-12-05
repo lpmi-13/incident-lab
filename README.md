@@ -1,0 +1,39 @@
+# Incident Lab
+
+A closed-world incident response lab for a five-VM iximiuz Labs `flexbox` playground. The current scenario covers credential triage through Support export, Worker bundle, and Release trace variants; the lab name and infrastructure can also host other incident types. The repository is private build source. The five GHCR rootfs packages must be publicly readable so iximiuz can boot them, while the playground remains owner-only. The build scripts do not publish automatically.
+
+## Local checks
+
+`make check` compiles the Python runtime and checks browser JavaScript. Integration tests require a disposable PostgreSQL 18 database:
+
+```bash
+TEST_DATABASE_URL=postgresql://postgres:labtest@127.0.0.1:55432/labtest .venv/bin/pytest -q
+```
+
+After `make images`, run `.venv/bin/python e2e/local_stack.py` for a disposable local end-to-end smoke through both baked Nginx routes. It uses a temporary Docker network and stops its containers on exit.
+
+For a published end-to-end check, start a fresh run of the owner-only playground, then run the learner-visible probe from `edge-01`:
+
+```bash
+rtk labctl playground start --as-free-tier-user --safety-disclaimer-consent --quiet incident-lab-2a99a5d5
+rtk labctl cp -m edge-01 tools/live_e2e.py RUN_ID:/tmp/live_e2e.py
+rtk labctl ssh -m edge-01 -u root RUN_ID -- python3 /tmp/live_e2e.py
+```
+
+Replace `RUN_ID` with the ID printed by the first command. The probe discovers evidence from indexed logs, identifies the exact key through `keys` commands, submits it to the Room, revokes the key, and waits for healthy completion. It does not inspect private controller state or print raw key values. It checks the log UI route over HTTP; it does not exercise browser interaction or a long open-terminal session.
+
+## Build for a private substrate spike
+
+1. Run `make images` on an amd64 host with Docker. It generates private build credentials under ignored `.build/`, builds the API image, bakes it into both k3s root filesystems, and builds five VM root filesystems. All packages and images are acquired at build time.
+2. Push the five rootfs images to a registry the playground can pull, and collect their immutable digests. Render `playground/manifest.yaml` with `python3 playground/render_manifest.py --image edge=oci://...@sha256:...` (repeat for all five roles). The renderer rejects unpinned refs. Run `python3 tools/check_public_rootfs.py` to verify every rendered GHCR digest is anonymously readable before starting iximiuz; private GHCR packages fail this check.
+3. Keep the rendered playground private. A private free-tier spike must measure cold start, 5–15 log events/second, memory/disk, query latency, pod restart behavior, and browser log access before any publication decision.
+
+The manifest asks for five 1-vCPU VMs and 8 GiB total RAM, matching the locally measured Break Team substrate. `ops-01` has `noSSH: true`. The log index contains gateway, diagnostic, and application events; controller state and controller logs are kept outside it. The PostgreSQL audit table is append-only and remains outside app pods.
+
+## Learner path
+
+Open the Room tab, then keep the edge terminal open. Use the VictoriaLogs browser and `sudo keys list`, `sudo keys show ID`, and `sudo keys history ID`. Submit exact credential and event IDs to the Room. For a human key use `sudo keys revoke ID` or `sudo keys delete ID`; service rotation uses `sudo keys rotate ID` and updates its Kubernetes binding before revoking the old key.
+
+The room reveals the seed and answer chain only after success or explicit exercise end. The [ledger](LEDGER.md) records completed work and remaining validation.
+
+For private test runs, `playground/render_manifest.py --template worker_bundle --two-key` (or `release_trace`) adds a boot-time systemd override only on `ops-01`. The default manifest is Support export. The controller also accepts `TEMPLATE=auto` and a private 32-byte hex `SCENARIO_SEED` for replay. Keep the seed and answer map on ops; the manifest carries only the authored template choice.

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Incident Lab</title>
+  <link rel="stylesheet" href="/static/room.css">
+  <script defer src="/static/room.js"></script>
+</head>
+<body>
+  <header>
+    <div class="eyebrow">INCIDENT RESPONSE EXERCISE</div>
+    <h1>Incident Lab</h1>
+    <p>Find the affected credential, explain the action and exposure, contain the key, then verify the system still works.</p>
+  </header>
+  <main>
+    <section class="card status">
+      <div class="row"><h2>Room status</h2><strong id="phase">Loading</strong></div>
+      <p id="notice" class="notice"></p>
+      <p id="alert" class="alert" hidden></p>
+      <p id="health">Checking services…</p>
+      <button id="start">Start exercise</button>
+      <button id="end" class="secondary">End exercise and debrief</button>
+    </section>
+
+    <section class="card">
+      <h2>System map</h2>
+      <div class="map"><span>Customers &amp; staff</span><span>edge-01<br>gateway</span><span>app-01 / app-02<br>auth · orders · catalog · billing · export</span><span>data-01<br>PostgreSQL</span></div>
+      <p>Use <a href="/logs/" target="_blank" rel="noopener">Explore logs</a> and the edge terminal. On the terminal, run <code>sudo keys list</code>, <code>sudo keys show ID</code>, or <code>sudo keys history ID</code>. Native <code>journalctl</code>, <code>kubectl logs</code>, and SQL are also available.</p>
+      <p class="small">The log browser can reveal streams and fields. Look for an evidence chain across services; routine rejected requests and privileged actions also occur.</p>
+    </section>
+
+    <section class="card">
+      <h2>Submit your finding</h2>
+      <p>Enter the affected credential ID or IDs and the event IDs for the unusual action, leak, and effective privilege.</p>
+      <form id="evidence">
+        <label>Affected credential IDs, separated by commas<input id="credential-ids" autocomplete="off" required></label>
+        <div class="fields">
+          <label>Unusual action event ID<input id="action-id" autocomplete="off" required></label>
+          <label>Leak event ID<input id="leak-id" autocomplete="off" required></label>
+          <label>Privilege event ID<input id="privilege-id" autocomplete="off" required></label>
+          <label>Additional trace event ID, if found<input id="trace-id" autocomplete="off"></label>
+        </div>
+        <button type="submit">Check evidence</button>
+      </form>
+      <p id="feedback" role="status"></p>
+    </section>
+
+    <section class="card">
+      <h2>Containment and verification</h2>
+      <p>For a human key, use <code>sudo keys revoke ID</code> or <code>sudo keys delete ID</code>. For an in-use service key, use <code>sudo keys rotate ID</code>; this replaces its binding before disabling the old key.</p>
+      <p id="verification">Verification begins after the incident.</p>
+      <button id="hint" class="secondary">Get a hint</button>
+      <p id="hint-text"></p>
+    </section>
+
+    <section class="card" id="debrief" hidden>
+      <h2>Debrief</h2>
+      <pre id="debrief-body"></pre>
+      <p>Explain in your own words how the request, authenticated key, effective scope, leak artifact, and containment result fit together.</p>
+    </section>
+  </main>
+  <footer>All identities, secrets, traffic, and addresses in this exercise are synthetic and confined to the playground.</footer>
+</body>
+</html>

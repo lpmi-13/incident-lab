@@ -1,0 +1,18 @@
+[Unit]
+Description=Private Incident Lab controller
+After=network-online.target victoria-logs.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/incident-lab/ops.env
+Environment=PYTHONPATH=/opt/incident-lab
+Environment=PORT=8081
+Environment=KUBECONFIG=/etc/incident-lab/kubeconfig
+ExecStart=/usr/bin/python3 -m lab.controller
+Restart=always
+RestartSec=3
+StateDirectory=incident-lab
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

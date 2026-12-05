@@ -1,0 +1,12 @@
+.git
+.venv
+.pytest_cache
+.build
+**/__pycache__
+tests
+playground
+rootfs
+k8s
+README.md
+LEDGER.md
+uv.lock

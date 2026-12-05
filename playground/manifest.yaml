@@ -1,0 +1,232 @@
+{
+  "kind": "playground",
+  "name": "incident-lab",
+  "base": "flexbox",
+  "title": "Incident Lab",
+  "description": "Investigate and contain a simulated incident in a multi-tenant order platform.",
+  "categories": [
+    "kubernetes",
+    "observability",
+    "security"
+  ],
+  "markdown": "Open the Room tab, then use the edge-01 terminal to investigate. All data and identities are synthetic.",
+  "playground": {
+    "networks": [
+      {
+        "name": "local",
+        "subnet": "172.16.0.0/24"
+      }
+    ],
+    "machines": [
+      {
+        "name": "edge-01",
+        "users": [
+          {
+            "name": "root"
+          },
+          {
+            "name": "laborant",
+            "default": true,
+            "welcome": "Use the Room tab to begin, and keep this terminal open during the exercise."
+          }
+        ],
+        "drives": [
+          {
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-edge-rootfs:branding-20261204-01@sha256:ad5fcf2509b8c894f7cf9937b1da9e53480d358d9676059ba18b4bc349633017",
+            "mount": "/",
+            "size": "8GiB"
+          }
+        ],
+        "network": {
+          "interfaces": [
+            {
+              "address": "172.16.0.10/24",
+              "network": "local"
+            }
+          ]
+        },
+        "resources": {
+          "cpuCount": 1,
+          "ramSize": "1GiB"
+        }
+      },
+      {
+        "name": "app-01",
+        "users": [
+          {
+            "name": "root"
+          },
+          {
+            "name": "laborant",
+            "default": true,
+            "welcome": "Use the Room tab to begin, and keep this terminal open during the exercise."
+          }
+        ],
+        "drives": [
+          {
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-app-server-rootfs:branding-20261204-01@sha256:6e3547b4c90b37ee39754a4a6969a64f79cb72010f318612b64906b712928883",
+            "mount": "/",
+            "size": "12GiB"
+          }
+        ],
+        "network": {
+          "interfaces": [
+            {
+              "address": "172.16.0.11/24",
+              "network": "local"
+            }
+          ]
+        },
+        "resources": {
+          "cpuCount": 1,
+          "ramSize": "2GiB"
+        }
+      },
+      {
+        "name": "app-02",
+        "users": [
+          {
+            "name": "root"
+          },
+          {
+            "name": "laborant",
+            "default": true,
+            "welcome": "Use the Room tab to begin, and keep this terminal open during the exercise."
+          }
+        ],
+        "drives": [
+          {
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-app-agent-rootfs:branding-20261204-01@sha256:536a7ab87a5ab9d693a1daa9612b1cf107fa74e88a936f59b6048a598e538e92",
+            "mount": "/",
+            "size": "12GiB"
+          }
+        ],
+        "network": {
+          "interfaces": [
+            {
+              "address": "172.16.0.14/24",
+              "network": "local"
+            }
+          ]
+        },
+        "resources": {
+          "cpuCount": 1,
+          "ramSize": "1536MiB"
+        }
+      },
+      {
+        "name": "data-01",
+        "users": [
+          {
+            "name": "root"
+          },
+          {
+            "name": "laborant",
+            "default": true,
+            "welcome": "Use the Room tab to begin, and keep this terminal open during the exercise."
+          }
+        ],
+        "drives": [
+          {
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-data-rootfs:branding-20261204-01@sha256:892ac58875538e1c0b327f046b93d4b9d9b0f811388195b7d7f6447b2c1d2b04",
+            "mount": "/",
+            "size": "8GiB"
+          }
+        ],
+        "network": {
+          "interfaces": [
+            {
+              "address": "172.16.0.12/24",
+              "network": "local"
+            }
+          ]
+        },
+        "resources": {
+          "cpuCount": 1,
+          "ramSize": "1GiB"
+        }
+      },
+      {
+        "name": "ops-01",
+        "users": [
+          {
+            "name": "root"
+          },
+          {
+            "name": "laborant",
+            "default": true,
+            "welcome": "Use the Room tab to begin, and keep this terminal open during the exercise."
+          }
+        ],
+        "drives": [
+          {
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-ops-rootfs:branding-20261204-01@sha256:78ac150a8fd97235d34d11503d0df6a0dd49a43455f0ab2ed41e9488eca0cb01",
+            "mount": "/",
+            "size": "12GiB"
+          }
+        ],
+        "network": {
+          "interfaces": [
+            {
+              "address": "172.16.0.13/24",
+              "network": "local"
+            }
+          ]
+        },
+        "resources": {
+          "cpuCount": 1,
+          "ramSize": "2560MiB"
+        },
+        "noSSH": true
+      }
+    ],
+    "tabs": [
+      {
+        "id": "room",
+        "kind": "http-port",
+        "name": "Room",
+        "machine": "ops-01",
+        "number": 8080
+      },
+      {
+        "id": "terminal-edge-01",
+        "kind": "terminal",
+        "name": "edge-01",
+        "machine": "edge-01"
+      },
+      {
+        "id": "terminal-app-01",
+        "kind": "terminal",
+        "name": "app-01",
+        "machine": "app-01"
+      },
+      {
+        "id": "terminal-data-01",
+        "kind": "terminal",
+        "name": "data-01",
+        "machine": "data-01"
+      }
+    ],
+    "initTasks": {
+      "wait_for_room": {
+        "name": "wait_for_room",
+        "machine": "ops-01",
+        "init": true,
+        "user": "root",
+        "timeout_seconds": 300,
+        "run": "#!/bin/bash\nset -euo pipefail\nfor attempt in {1..45}; do\n  if curl -fsS -m 3 http://127.0.0.1:8080/api/preflight | jq -e .ready >/dev/null; then exit 0; fi\n  sleep 3\ndone\nexit 1\n"
+      }
+    },
+    "accessControl": {
+      "canList": [
+        "owner"
+      ],
+      "canRead": [
+        "owner"
+      ],
+      "canStart": [
+        "owner"
+      ]
+    }
+  }
+}

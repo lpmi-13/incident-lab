@@ -1,0 +1,63 @@
+import os
+import uuid
+
+import psycopg
+import pytest
+
+from lab.identity import Store
+
+
+@pytest.fixture
+def store():
+    dsn = os.environ.get("TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("set TEST_DATABASE_URL to a disposable PostgreSQL database")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
+        conn.execute("CREATE SCHEMA public")
+        conn.execute(open("schema.sql", encoding="utf-8").read())
+    return Store(dsn, "test-pepper-with-enough-entropy-123")
+
+
+def test_exact_key_revocation_and_rotation(store):
+    payload = {
+        "tenants": [{"tenant_id": "t1", "name": "Tenant"}],
+        "principals": [{"principal_id": "p1", "display_name": "Ada", "kind": "human", "tenant_id": "t1"}],
+        "credentials": [
+            {"credential_id": "cred_a", "principal_id": "p1", "name": "support primary",
+             "secret": "cil_a", "scopes": ["catalog:read", "exports:write"]},
+            {"credential_id": "cred_b", "principal_id": "p1", "name": "support backup",
+             "secret": "cil_b", "scopes": ["catalog:read"]},
+        ],
+    }
+    store.bootstrap(payload, "bootstrap1")
+    actor = store.authenticate("cil_a", "request1")
+    assert actor["credential_id"] == "cred_a"
+    status, result = store.business(actor, "export", "t1", 1000, "request1")
+    assert status == 200 and result["event_id"]
+    replacement = store.replacement("cred_a", "rotation1")
+    assert store.authenticate(replacement["secret"], "request2")["credential_id"] == replacement["credential_id"]
+    store.revoke("cred_a", "rotation2")
+    assert store.authenticate("cil_a", "request3") is None
+    assert store.authenticate("cil_b", "request4")["credential_id"] == "cred_b"
+    events = store.history("cred_a")
+    assert {e["event"] for e in events} >= {"key_issued", "tenant_export", "key_revoked"}
+    with store.connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) AS n FROM exports")
+        assert cur.fetchone()["n"] == 1
+        with pytest.raises(psycopg.Error):
+            cur.execute("DELETE FROM audit_events WHERE event_id=%s", (uuid.UUID(result["event_id"]),))
+
+
+def test_deleted_service_key_can_be_replaced_from_tombstone(store):
+    payload = {"tenants": [{"tenant_id": "t1", "name": "Tenant"}],
+               "principals": [{"principal_id": "svc1", "display_name": "export worker",
+                               "kind": "service", "tenant_id": "t1"}],
+               "credentials": [{"credential_id": "old", "principal_id": "svc1",
+                                "name": "primary", "secret": "cil_old", "scopes": ["exports:write"]}]}
+    store.bootstrap(payload, "bootstrap1")
+    store.revoke("old", "mistake1", "key_deleted")
+    assert store.authenticate("cil_old", "request1") is None
+    replacement = store.replacement("old", "repair1")
+    assert store.authenticate(replacement["secret"], "request2")["credential_id"] == replacement["credential_id"]
+    assert store.roster("old")[0]["state"] == "revoked"

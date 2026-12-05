@@ -1,0 +1,18 @@
+[Unit]
+Description=Synthetic diagnostic artifact endpoint
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/incident-lab/edge.env
+Environment=PYTHONPATH=/opt/incident-lab
+ExecStart=/usr/bin/python3 -m lab.diagnostics
+Restart=always
+RestartSec=2
+StandardOutput=append:/var/log/incident-lab/diagnostics.jsonl
+StandardError=journal
+StateDirectory=incident-lab
+LogsDirectory=incident-lab
+
+[Install]
+WantedBy=multi-user.target

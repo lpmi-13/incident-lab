@@ -1,0 +1,4 @@
+#!/bin/sh
+export PYTHONPATH=/opt/incident-lab
+export KUBECONFIG=/etc/incident-lab/kubeconfig
+exec /usr/bin/python3 -m lab.keys "$@"

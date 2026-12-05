@@ -1,0 +1,16 @@
+server {
+    listen 80;
+    access_log /var/log/nginx/access.log incident;
+    client_max_body_size 64k;
+    location /diagnostics/ {
+        proxy_pass http://127.0.0.1:8090;
+        proxy_set_header X-Request-ID $lab_request_id;
+    }
+    location / {
+        proxy_pass http://app-01:30080;
+        proxy_set_header X-Request-ID $lab_request_id;
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header X-Client-Label $http_x_client_label;
+        proxy_read_timeout 10s;
+    }
+}

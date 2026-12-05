@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Run one Support export through local built images and both Nginx gateways.
+
+This uses host networking for the five application processes; it does not emulate k3s or VM
+resource limits. It starts only disposable Docker containers and stops them in a finally block.
+"""
+
+import json
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+
+import psycopg
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CREDS = json.loads((ROOT / ".build/credentials.json").read_text())
+PREFIX = "cil-local-"
+NETWORK = PREFIX + uuid.uuid4().hex[:8]
+containers = []
+
+
+def docker(*args, capture=True):
+    result = subprocess.run(["docker", *args], check=False, text=True,
+                            capture_output=capture)
+    if result.returncode:
+        raise RuntimeError("Docker " + args[0] + " failed: " + (result.stderr or "").strip()[:500])
+    return result.stdout.strip() if capture else ""
+
+
+def start(name, *args):
+    docker("run", "--rm", "-d", "--name", PREFIX + name, *args)
+    containers.append(PREFIX + name)
+
+
+def get(url, method="GET", payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
+    with urlopen(req, timeout=5) as response:
+        return response.status, json.loads(response.read() or b"{}")
+
+
+def wait_for(url, seconds=40):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            with urlopen(url, timeout=3) as response:
+                if response.status == 200:
+                    return
+        except (URLError, OSError):
+            time.sleep(0.3)
+    raise RuntimeError("service did not become ready: " + url)
+
+
+def main():
+    dsn = "postgresql://postgres:labtest@127.0.0.1:55433/labtest"
+    success = False
+    try:
+        docker("network", "create", NETWORK)
+        start("pg", "-e", "POSTGRES_PASSWORD=labtest", "-e", "POSTGRES_DB=labtest",
+              "--network", NETWORK, "--network-alias", "data-01",
+              "-p", "127.0.0.1:55433:5432", "postgres:18")
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                with psycopg.connect(dsn, autocommit=True) as conn:
+                    conn.execute((ROOT / "schema.sql").read_text())
+                break
+            except psycopg.OperationalError:
+                time.sleep(0.3)
+        else:
+            raise RuntimeError("PostgreSQL did not become ready")
+        start("app", "--network", NETWORK, "--network-alias", "app-01",
+              "-p", "127.0.0.1:53080:30080",
+              "-e", "DATABASE_URL=postgresql://postgres:labtest@data-01:5432/labtest",
+              "-e", "KEY_PEPPER=" + CREDS["key_pepper"],
+              "-e", "LAB_ADMIN_TOKEN=" + CREDS["admin_token"], "-e", "PORT=30080",
+              "registry.incident.internal/api:1.0.0")
+        wait_for("http://127.0.0.1:53080/healthz")
+        edge_command = ("export PYTHONPATH=/opt/incident-lab; "
+                        "python3 -m lab.diagnostics & exec nginx -g 'daemon off;'")
+        start("edge", "--network", NETWORK, "--network-alias", "edge-01",
+              "-p", "127.0.0.1:58080:80", "--user", "root",
+              "-e", "LAB_ADMIN_TOKEN=" + CREDS["admin_token"],
+              "-e", "ARTIFACT_DIR=/tmp/cil-diagnostics",
+              "--entrypoint", "/bin/bash",
+              "ghcr.io/lpmi-13/incident-lab-edge-rootfs:dev", "-lc", edge_command)
+        wait_for("http://127.0.0.1:58080/healthz")
+        ops_command = ("export PYTHONPATH=/opt/incident-lab; "
+                       "victoria-logs-prod -storageDataPath=/tmp/cil-vl >/tmp/cil-vl.log 2>&1 & "
+                       "python3 -m lab.controller >/tmp/cil-controller.log 2>&1 & "
+                       "exec nginx -g 'daemon off;'")
+        start("ops", "--network", NETWORK, "--network-alias", "ops-01",
+              "-p", "127.0.0.1:58081:8080", "--user", "root",
+              "-e", "APP_URL=http://app-01:30080", "-e", "EDGE_URL=http://edge-01",
+              "-e", "DIAGNOSTICS_URL=http://edge-01:8090",
+              "-e", "LAB_ADMIN_TOKEN=" + CREDS["admin_token"], "-e", "KUBECONFIG=",
+              "-e", "LOG_URL=", "-e", "PORT=8081", "-e", "STATE_PATH=/tmp/cil-private.json",
+              "-e", "BASELINE_SECONDS=0", "-e", "STABLE_SECONDS=2",
+              "--entrypoint", "/bin/bash",
+              "ghcr.io/lpmi-13/incident-lab-ops-rootfs:dev", "-lc", ops_command)
+        wait_for("http://127.0.0.1:58081/healthz")
+        assert get("http://127.0.0.1:58081/api/preflight")[1]["ready"]
+        with urlopen("http://127.0.0.1:58081/logs/", timeout=5) as response:
+            assert response.status == 200 and "vmui" in response.url
+        get("http://127.0.0.1:58081/api/start", method="POST")
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            status = get("http://127.0.0.1:58081/api/status")[1]
+            if status["phase"] == "incident":
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("incident did not start")
+        state = json.loads(docker("exec", PREFIX + "ops", "cat", "/tmp/cil-private.json"))
+        assert state["evidence"]["action"] and state["evidence"]["leak"]
+        assert get("http://127.0.0.1:58081/api/submit", method="POST",
+                   payload={"credential_ids": state["target_ids"],
+                            "event_ids": state["evidence"]})[1]["accepted"]
+        docker("exec", "--user", "root", PREFIX + "edge", "keys", "revoke", state["target_ids"][0])
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            status = get("http://127.0.0.1:58081/api/status")[1]
+            if status["phase"] == "complete":
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("containment did not pass")
+        print("Local stack passed: Room, both Nginx routes, artifact, real attack, CLI revocation, and evaluator")
+        success = True
+    finally:
+        if not success:
+            for name in containers:
+                try:
+                    print(name + " logs:\n" + docker("logs", "--tail", "12", name))
+                except RuntimeError:
+                    pass
+        for name in reversed(containers):
+            try:
+                docker("stop", name)
+            except RuntimeError:
+                pass
+        try:
+            docker("network", "rm", NETWORK)
+        except RuntimeError:
+            pass
+
+
+if __name__ == "__main__":
+    main()

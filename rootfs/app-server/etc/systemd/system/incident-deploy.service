@@ -1,0 +1,16 @@
+[Unit]
+Description=Deploy Incident Lab once at first boot
+After=k3s.service
+Wants=k3s.service
+ConditionPathExists=!/var/lib/incident-lab/deployed
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=0
+ExecStart=/usr/local/libexec/incident-deploy
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+marker=/var/lib/incident-lab/deployed
+[[ -e "$marker" ]] && exit 0
+until kubectl wait --for=condition=Ready node/app-01 node/app-02 --timeout=15s >/dev/null 2>&1; do sleep 2; done
+kubectl apply -f /opt/incident-lab/manifests/00-namespace.yaml
+kubectl apply -f /opt/incident-lab/api-secret.json
+kubectl apply -f /opt/incident-lab/bindings/
+kubectl apply -f /opt/incident-lab/manifests/20-platform.yaml
+kubectl apply -f /opt/incident-lab/client-deployments.json
+install -d /var/lib/incident-lab
+touch "$marker"

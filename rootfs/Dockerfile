@@ -1,0 +1,102 @@
+# syntax=docker/dockerfile:1
+FROM ghcr.io/iximiuz/labs/rootfs:ubuntu-26-04@sha256:9be358de5a0eee258adf110f6fd33f1dfea39acf71d17754920c954a83563145 AS base
+USER root
+ENV HOME=/root
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl jq less procps python3 sudo vim-tiny \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM base AS edge
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx \
+    && rm -rf /var/lib/apt/lists/*
+ADD --checksum=sha256:c04487523e7aa7d1493f7808174c899db93d7a9cf57531420cd76b9bd415f8f4 \
+    --chmod=755 https://dl.k8s.io/release/v1.37.2/bin/linux/amd64/kubectl /usr/local/bin/kubectl
+COPY lab/__init__.py lab/keys.py lab/diagnostics.py lab/log_forwarder.py /opt/incident-lab/lab/
+COPY rootfs/edge/ /
+COPY .build/edge.env /etc/incident-lab/edge.env
+COPY .build/admin-token /etc/incident-lab/admin-token
+COPY .build/kubeconfig.json /etc/incident-lab/kubeconfig
+RUN set -eu; chmod 0600 /etc/incident-lab/edge.env /etc/incident-lab/admin-token /etc/incident-lab/kubeconfig; \
+    install -d -m 0755 /var/log/incident-lab /var/lib/incident-lab; \
+    install -D -m 0600 /etc/incident-lab/kubeconfig /root/.kube/config; \
+    install -D -m 0600 -o laborant -g laborant /etc/incident-lab/kubeconfig /home/laborant/.kube/config; \
+    chmod 0755 /usr/local/bin/keys; \
+    rm -f /etc/nginx/sites-enabled/default; \
+    ln -s /etc/nginx/sites-available/incident-lab /etc/nginx/sites-enabled/incident-lab; \
+    systemctl enable nginx incident-diagnostics incident-log-forwarder
+USER laborant
+ENV HOME=/home/laborant
+
+FROM base AS cluster-node
+ADD --checksum=sha256:265b3ee6a3198ef14033c63ef46cbb32370d83795199fb6d1b01f21575eddbda \
+    --chmod=755 https://github.com/k3s-io/k3s/releases/download/v1.37.2%2Bk3s1/k3s /usr/local/bin/k3s
+ADD --checksum=sha256:c04487523e7aa7d1493f7808174c899db93d7a9cf57531420cd76b9bd415f8f4 \
+    --chmod=755 https://dl.k8s.io/release/v1.37.2/bin/linux/amd64/kubectl /usr/local/bin/kubectl
+COPY .build/images/ /var/lib/rancher/k3s/agent/images/
+COPY lab/log_forwarder.py /opt/incident-lab/lab/log_forwarder.py
+COPY lab/__init__.py /opt/incident-lab/lab/__init__.py
+COPY rootfs/cluster-node/ /
+RUN systemctl enable incident-log-forwarder
+
+FROM cluster-node AS app-server
+COPY rootfs/app-server/ /
+COPY k8s/ /opt/incident-lab/manifests/
+COPY .build/api-secret.json /opt/incident-lab/api-secret.json
+COPY .build/bindings/ /opt/incident-lab/bindings/
+COPY .build/client-deployments.json /opt/incident-lab/client-deployments.json
+COPY .build/k3s-server.json /etc/rancher/k3s/config.yaml
+COPY .build/tokens.csv /etc/rancher/k3s/tokens.csv
+RUN chmod 0600 /etc/rancher/k3s/config.yaml /etc/rancher/k3s/tokens.csv /opt/incident-lab/api-secret.json \
+    && chmod 0755 /usr/local/libexec/incident-deploy \
+    && systemctl enable k3s incident-deploy
+USER laborant
+ENV HOME=/home/laborant
+
+FROM cluster-node AS app-agent
+COPY rootfs/app-agent/ /
+COPY .build/k3s-agent.json /etc/rancher/k3s/config.yaml
+RUN chmod 0600 /etc/rancher/k3s/config.yaml && systemctl enable k3s-agent
+USER laborant
+ENV HOME=/home/laborant
+
+FROM base AS data
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-18 \
+    && rm -rf /var/lib/apt/lists/*
+COPY rootfs/data/ /
+COPY schema.sql /tmp/incident-lab/schema.sql
+COPY .build/roles.sql /tmp/incident-lab/roles.sql
+RUN set -eu; \
+    cat /tmp/incident-lab/pg_hba.append >>/etc/postgresql/18/main/pg_hba.conf; \
+    chown -R postgres:postgres /tmp/incident-lab; \
+    install -d -o postgres -g postgres /run/postgresql; \
+    pg_ctlcluster 18 main start; \
+    runuser -u postgres -- psql -v ON_ERROR_STOP=1 -f /tmp/incident-lab/roles.sql; \
+    runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d incident_lab -f /tmp/incident-lab/schema.sql; \
+    runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d incident_lab -c 'GRANT ALL ON ALL TABLES IN SCHEMA public TO lab_app'; \
+    pg_ctlcluster 18 main stop; \
+    rm -rf /tmp/incident-lab; \
+    systemctl enable postgresql
+USER laborant
+ENV HOME=/home/laborant
+
+FROM base AS ops
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx \
+    && rm -rf /var/lib/apt/lists/*
+ADD --checksum=sha256:de97e0adeca3514fb6f71e8cbdd60a81736a2352734d237c7393e160eda68111 \
+    https://github.com/VictoriaMetrics/VictoriaLogs/releases/download/v1.55.0/victoria-logs-linux-amd64-v1.55.0.tar.gz /tmp/victoria-logs.tar.gz
+ADD --checksum=sha256:c04487523e7aa7d1493f7808174c899db93d7a9cf57531420cd76b9bd415f8f4 \
+    --chmod=755 https://dl.k8s.io/release/v1.37.2/bin/linux/amd64/kubectl /usr/local/bin/kubectl
+RUN tar -xzf /tmp/victoria-logs.tar.gz -C /usr/local/bin && chmod 0755 /usr/local/bin/victoria-logs-prod \
+    && rm /tmp/victoria-logs.tar.gz
+COPY lab /opt/incident-lab/lab
+COPY rootfs/ops/ /
+COPY .build/ops.env /etc/incident-lab/ops.env
+COPY .build/kubeconfig.json /etc/incident-lab/kubeconfig
+RUN set -eu; chmod 0600 /etc/incident-lab/ops.env /etc/incident-lab/kubeconfig; \
+    install -d -o laborant -g laborant /var/lib/incident-lab; \
+    install -d /var/lib/victorialogs; \
+    rm -f /etc/nginx/sites-enabled/default; \
+    ln -s /etc/nginx/sites-available/incident-room /etc/nginx/sites-enabled/incident-room; \
+    systemctl enable nginx victoria-logs incident-controller
+USER laborant
+ENV HOME=/home/laborant
