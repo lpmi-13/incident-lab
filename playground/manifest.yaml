@@ -32,7 +32,7 @@
         ],
         "drives": [
           {
-            "source": "oci://ghcr.io/lpmi-13/incident-lab-edge-rootfs:branding-20261204-01@sha256:ad5fcf2509b8c894f7cf9937b1da9e53480d358d9676059ba18b4bc349633017",
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-edge-rootfs:v1@sha256:6b1f1b4b19fbd845694d6604e1bfd65603639202d4782a33c53601d4fbafb8be",
             "mount": "/",
             "size": "8GiB"
           }
@@ -64,7 +64,7 @@
         ],
         "drives": [
           {
-            "source": "oci://ghcr.io/lpmi-13/incident-lab-app-server-rootfs:branding-20261204-01@sha256:6e3547b4c90b37ee39754a4a6969a64f79cb72010f318612b64906b712928883",
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-app-server-rootfs:v1@sha256:0e24a9634d13ed1b768572bb23795e1742928a7ce5737f2416f2dd118758da63",
             "mount": "/",
             "size": "12GiB"
           }
@@ -96,7 +96,7 @@
         ],
         "drives": [
           {
-            "source": "oci://ghcr.io/lpmi-13/incident-lab-app-agent-rootfs:branding-20261204-01@sha256:536a7ab87a5ab9d693a1daa9612b1cf107fa74e88a936f59b6048a598e538e92",
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-app-agent-rootfs:v1@sha256:5347f16b17d966c5b319c92a2d004f61f7f581e18f57cd9e280835583cf8a11d",
             "mount": "/",
             "size": "12GiB"
           }
@@ -128,7 +128,7 @@
         ],
         "drives": [
           {
-            "source": "oci://ghcr.io/lpmi-13/incident-lab-data-rootfs:branding-20261204-01@sha256:892ac58875538e1c0b327f046b93d4b9d9b0f811388195b7d7f6447b2c1d2b04",
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-data-rootfs:v1@sha256:f48d534a6dc737c2cd8857cb420428c66f0823c7fff99cdea8918175d499056f",
             "mount": "/",
             "size": "8GiB"
           }
@@ -160,7 +160,7 @@
         ],
         "drives": [
           {
-            "source": "oci://ghcr.io/lpmi-13/incident-lab-ops-rootfs:branding-20261204-01@sha256:78ac150a8fd97235d34d11503d0df6a0dd49a43455f0ab2ed41e9488eca0cb01",
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-ops-rootfs:v1@sha256:96a2321c454499941bc410b257491ef6ac8f8b4a0f111a79b14f9cc1f0011025",
             "mount": "/",
             "size": "12GiB"
           }

@@ -28,6 +28,8 @@ Replace `RUN_ID` with the ID printed by the first command. The probe discovers e
 2. Push the five rootfs images to a registry the playground can pull, and collect their immutable digests. Render `playground/manifest.yaml` with `python3 playground/render_manifest.py --image edge=oci://...@sha256:...` (repeat for all five roles). The renderer rejects unpinned refs. Run `python3 tools/check_public_rootfs.py` to verify every rendered GHCR digest is anonymously readable before starting iximiuz; private GHCR packages fail this check.
 3. Keep the rendered playground private. A private free-tier spike must measure cold start, 5–15 log events/second, memory/disk, query latency, pod restart behavior, and browser log access before any publication decision.
 
+For subsequent releases, run `bash playground/publish.sh`. The first run changes the current `branding-...` tag to `v1`; later runs publish `v2`, `v3`, and so on. It builds and pushes all five rootfs images, verifies their public digest reads, pins the new digests, and updates the existing owner-only playground. Pass an explicit `vN` tag to override the increment. If only the remote update fails, retry with `bash playground/publish.sh --sync-remote`. Set `PLAYGROUND_NAME` to target a different existing playground.
+
 The manifest asks for five 1-vCPU VMs and 8 GiB total RAM, matching the locally measured Break Team substrate. `ops-01` has `noSSH: true`. The log index contains gateway, diagnostic, and application events; controller state and controller logs are kept outside it. The PostgreSQL audit table is append-only and remains outside app pods.
 
 ## Learner path

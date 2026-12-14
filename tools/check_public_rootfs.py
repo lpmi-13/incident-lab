@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify every rendered rootfs manifest is anonymously readable by digest."""
 
+import argparse
 import hashlib
 import json
 import re
@@ -46,7 +47,10 @@ def public_manifest(ref):
 
 
 def main():
-    spec = json.loads(MANIFEST.read_text())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("manifest", nargs="?", type=Path, default=MANIFEST)
+    args = parser.parse_args()
+    spec = json.loads(args.manifest.read_text())
     for machine in spec["playground"]["machines"]:
         try:
             public_manifest(machine["drives"][0]["source"])
