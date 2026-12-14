@@ -12,7 +12,7 @@ import uuid
 from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import psycopg
@@ -43,6 +43,15 @@ def get(url, method="GET", payload=None):
     req = Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
     with urlopen(req, timeout=5) as response:
         return response.status, json.loads(response.read() or b"{}")
+
+
+def edge_status(path, secret=None):
+    headers = {"Authorization": "Bearer " + secret} if secret else {}
+    try:
+        with urlopen(Request("http://127.0.0.1:58080" + path, headers=headers), timeout=5) as response:
+            return response.status
+    except HTTPError as exc:
+        return exc.code
 
 
 def wait_for(url, seconds=40):
@@ -100,7 +109,8 @@ def main():
               "-e", "APP_URL=http://app-01:30080", "-e", "EDGE_URL=http://edge-01",
               "-e", "DIAGNOSTICS_URL=http://edge-01:8090",
               "-e", "LAB_ADMIN_TOKEN=" + CREDS["admin_token"], "-e", "KUBECONFIG=",
-              "-e", "LOG_URL=", "-e", "PORT=8081", "-e", "STATE_PATH=/tmp/cil-private.json",
+              "-e", "LOG_URL=", "-e", "LOG_STORAGE_PATH=", "-e", "MANIFEST_DIR=",
+              "-e", "PORT=8081", "-e", "STATE_PATH=/tmp/cil-private.json",
               "-e", "BASELINE_SECONDS=0", "-e", "STABLE_SECONDS=2",
               "--entrypoint", "/bin/bash",
               "ghcr.io/lpmi-13/incident-lab-ops-rootfs:dev", "-lc", ops_command)
@@ -141,7 +151,31 @@ def main():
             time.sleep(0.5)
         else:
             raise RuntimeError("containment did not pass")
-        print("Local stack passed: Room, both Nginx routes, artifact, real attack, UI rotation, and evaluator")
+
+        # Infinite play: a new scenario replaces the identity world and artifacts in place.
+        bystander = next(c for c in state["credentials"]
+                         if c["credential_id"] not in state["target_ids"]
+                         and c.get("state", "active") == "active" and not c.get("expires_at"))
+        assert edge_status("/v1/auth/check", bystander["secret"]) == 200
+        assert edge_status("/diagnostics/" + state["artifact_id"]) == 200
+        status, queued = get("http://127.0.0.1:58081/api/scenarios", method="POST", payload={})
+        assert status == 202 and queued["phase"] == "provisioning" and queued["scenario_number"] == 2
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            status = get("http://127.0.0.1:58081/api/status")[1]
+            if status["phase"] == "incident":
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("the new scenario did not reach its incident")
+        fresh = json.loads(docker("exec", PREFIX + "ops", "cat", "/tmp/cil-private.json"))
+        assert fresh["seed"] != state["seed"] and fresh["scenario_number"] == 2
+        assert edge_status("/v1/auth/check", bystander["secret"]) == 401
+        assert edge_status("/diagnostics/" + state["artifact_id"]) == 404
+        assert edge_status("/diagnostics/" + fresh["artifact_id"]) == 200
+        assert get("http://127.0.0.1:58081/api/preflight")[1]["ready"]
+        print("Local stack passed: Room, both Nginx routes, artifact, real attack, UI rotation, "
+              "evaluator, and a new " + fresh["template"] + " scenario in place")
         success = True
     finally:
         if not success:

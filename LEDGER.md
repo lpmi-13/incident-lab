@@ -6,7 +6,7 @@ This file is the local handoff record. Update it immediately after each discrete
 
 - The implementation is in this repository. The owner-only iximiuz playground is `incident-lab-2a99a5d5` at `https://labs.iximiuz.com/playgrounds/incident-lab-2a99a5d5`. Its manifest uses five neutral-name digest-pinned GHCR rootfs packages and the default Support export scenario. The superseded playground and all five superseded packages have been removed.
 - Authored live runs completed Support export one-key, Worker bundle one-key and two-key, and Release trace two-key. Live rotation, interruption, deleted-key repair, two-key failure after one containment, recovery from paused ingestion, and baseline maintenance were observed. The latest full PostgreSQL-backed suite passed (`14 passed`); the later focused mass-revocation test passed (`1 passed`).
-- The user clarified on 2026-12-05 that the remaining acceptance check is an automated start-to-remediation run, not an independent blind learner study. A fresh run of the current published playground passed that check with indexed-log discovery and exact-key remediation. The separate 35–45-minute open-browser-terminal behavior has not been measured. Local Room containment and tab changes are now in the working tree; the published playground has not been updated with them. Generated secrets and evidence submissions are under ignored `.build/`.
+- The user clarified on 2026-12-05 that the remaining acceptance check is an automated start-to-remediation run, not an independent blind learner study. A fresh run of the current published playground passed that check with indexed-log discovery and exact-key remediation. The separate 35–45-minute open-browser-terminal behavior has not been measured. Room containment, tab changes and the in-place new-scenario control are in the working tree and were published by the user as v4 on 2026-12-14; the new-scenario probe passed live on that version (see the live validation history). Generated secrets and evidence submissions are under ignored `.build/`.
 
 ## Completed
 
@@ -219,9 +219,40 @@ Read-only preparation: `gh auth status` confirms the active GitHub account is `l
 - Updated the existing human CLI rotation to verify the replacement before and after revoking the old key. The local and published-run probes now use Room rotation.
 - Check: `make check` and the disposable PostgreSQL-backed suite passed (`27 passed`). The test database container was stopped and removed. No image or remote playground update has been made.
 
+### 2026-12-14 — New scenario in place (infinite play)
+
+- The Room has a **Start a new scenario** control, in the session row and in the debrief. It needs a JSON POST to `/api/scenarios`, asks for confirmation, and reloads the page. The controller saves a fresh seed as phase `provisioning`; template and key count come from that seed (each template about 1/3, two exposed keys about 1/3 of runs). The first scenario still honours `TEMPLATE`, `TWO_KEY` and `SCENARIO_SEED`.
+- Provisioning runs in the controller loop and is retried whole every 5 seconds until it succeeds. Steps:
+  1. Clear edge diagnostic artifacts (new admin-only `DELETE /internal/artifacts`).
+  2. Delete release-trace Jobs and Secrets by the new `incident-lab/scenario-artifact` label.
+  3. Reapply the platform and client Deployments baked into the ops image.
+  4. Replace the identity world in one transaction (`bootstrap` with `replace: true` uses TRUNCATE; the audit trigger still blocks UPDATE and DELETE).
+  5. Apply the client bindings, then restart and wait for `platform-api` and the four clients.
+  6. Stop VictoriaLogs, empty its storage and start it again.
+- The first scenario also provisions through the same path, with its seed saved before bootstrap, so a crash retries the same scenario.
+- Known gap: raw nginx and diagnostics log files on `edge-01` keep earlier scenarios' lines on disk. The index, database, credentials and pod logs start clean.
+- Check: `make check` passed; the disposable PostgreSQL-backed suite passed (`40 passed`), including the replace-and-replay path for all five template and key-count variants. The rebuilt local API, edge and ops images passed `e2e/local_stack.py` twice; both draws happened to be Support export. Its new-scenario step covers the Room API, replaced keys and artifacts. It does not cover k3s or the systemd log wipe, which have no local equivalent. No image or remote playground update has been made.
+
+### 2026-12-14 — Published new-scenario live check
+
+- The user published v4 (manifest pins `rootfs:v4` digests; data is unchanged). A fresh free-tier run `6b2071dabc65df0502a92848` booted in about 3 minutes into Support export scenario 1, with `scenario_number` present in the Room status.
+- `tools/live_new_scenario_probe.py` ran from `edge-01` as root for 9 consecutive passes (scenarios 1→10, including one start from an ended scenario). Every pass passed. Provisioning took 8–14 seconds; the next incident had indexed evidence 15–17 seconds after the request.
+- Each pass confirmed that the previous scenario's events were gone from the index, no old credential remained in the roster, all four bindings changed, and preflight was ready.
+- Scenario 4 drew Release trace and created labelled `job/release-4811b81a05` and `secret/release-4811b81a05`; resetting to scenario 5 removed both.
+- Scenarios 2 and 3 were also Support export (four Support draws in a row including the local runs). Ending scenario 3 revealed its seed, which recomputes locally to the chosen variant, so the streak was chance.
+- Memory after the resets: edge-01 used 250 of 973 MiB, app-01 873 of 1979, app-02 482 of 1475, data-01 227 of 973. VictoriaLogs RSS was 21 MiB just after a wipe. All pods had 0 restarts. ops-01 memory was not measurable (no SSH).
+- Observed: old `platform-api` and client pods stay `Terminating` for about 30 seconds after each reset. The Python processes run as PID 1 without a SIGTERM handler, so the kubelet waits out the grace period. Terminating pods leave the Service endpoints, so this is harmless.
+- Not checked: browser interaction with the button. The probe calls the same `/api/scenarios` endpoint.
+
+### 2026-12-14 — Prompt pod shutdown
+
+- `lab/identity.py` and `lab/client.py` now exit with status 0 on SIGTERM. As PID 1 in their containers they previously ignored it, so every rollout waited out the 30-second grace period.
+- Check: new `tests/test_shutdown.py` confirms both modules exit 0 on SIGTERM; a handler-less Python process reports -15 under the same signal. `make check` and the disposable PostgreSQL-backed suite passed (`42 passed`). Not yet published.
+
 ## Queue
 
-- Build and publish the updated ops image, pin its digest in the owner-only playground manifest, update the remote playground, and run a fresh live browser check before treating the new Room control as published.
+- Open the Room in a browser on a published run and press **Start a new scenario** (mid-incident and from the debrief) to confirm the confirmation dialog, reload and phase label.
+- Republish the API image (through the app rootfs images) to ship the SIGTERM handlers below, then confirm on a live run that replaced `platform-api` and client pods no longer stay `Terminating` for about 30 seconds after a new scenario.
 - A blind human usability study and 35–45-minute open-browser-terminal observation remain unperformed and are separate from the automated acceptance check.
 
 ## Handoff rules

@@ -10,7 +10,7 @@ A closed-world incident response lab for a five-VM iximiuz Labs `flexbox` playgr
 TEST_DATABASE_URL=postgresql://postgres:labtest@127.0.0.1:55432/labtest .venv/bin/pytest -q
 ```
 
-After `make images`, run `.venv/bin/python e2e/local_stack.py` for a disposable local end-to-end smoke through both baked Nginx routes. It uses a temporary Docker network and stops its containers on exit.
+After `make images`, run `.venv/bin/python e2e/local_stack.py` for a disposable local end-to-end smoke through both baked Nginx routes. It completes one scenario, starts a new one in place, and checks that the old keys and artifact are gone. It uses a temporary Docker network and stops its containers on exit.
 
 For a published end-to-end check, start a fresh run of the owner-only playground, then run the learner-visible probe from `edge-01`:
 
@@ -20,7 +20,9 @@ rtk labctl cp -m edge-01 tools/live_e2e.py RUN_ID:/tmp/live_e2e.py
 rtk labctl ssh -m edge-01 -u root RUN_ID -- python3 /tmp/live_e2e.py
 ```
 
-Replace `RUN_ID` with the ID printed by the first command. The probe discovers evidence from indexed logs, identifies the exact key through `keys` commands, submits it to the Room, rotates the key through the Room API, and waits for healthy completion. It does not inspect private controller state or print raw key values. It checks the log UI route over HTTP; it does not exercise browser interaction or a long open-terminal session.
+Replace `RUN_ID` with the ID printed by the first command. The probe discovers evidence from indexed logs, identifies the exact key through `keys` commands, submits it to the Room, rotates the key through the Room API, and waits for healthy completion. It does not inspect private controller state or print raw key values. It checks the log UI route over HTTP; it does not exercise browser interaction or a long open-terminal session. It expects a Support export scenario, so run it on a fresh playground run.
+
+To check in-place replay on the same run, copy `tools/live_new_scenario_probe.py` to `edge-01` and run it as root. It starts a new scenario through the Room API and waits for the next incident. It then checks that the previous scenario's indexed events, credentials, bindings and release-trace Jobs are gone and that services are healthy.
 
 ## Build for a private substrate spike
 
@@ -38,4 +40,6 @@ Open the Room tab and keep the edge terminal open for the platform session. The 
 
 The room reveals the seed and answer chain only after success or explicit exercise end. The [ledger](LEDGER.md) records completed work and remaining validation.
 
-For private test runs, `playground/render_manifest.py --template worker_bundle --two-key` (or `release_trace`) adds a boot-time systemd override only on `ops-01`. The default manifest is Support export. The controller also accepts `TEMPLATE=auto` and a private 32-byte hex `SCENARIO_SEED` for replay. Keep the seed and answer map on ops; the manifest carries only the authored template choice.
+The learner can press **Start a new scenario** at any time, without starting a new playground run. The controller then draws a fresh seed and picks the template and the number of exposed keys from it. It clears diagnostic artifacts and release-trace Jobs, and reapplies the baseline platform and client Deployments. It replaces the identity database in one transaction, rebinds and restarts the workloads, and empties the VictoriaLogs index. The new incident then starts. Raw nginx and diagnostics log files on `edge-01` keep earlier lines on disk; the indexed logs, database, credentials and pod logs start clean.
+
+For private test runs, `playground/render_manifest.py --template worker_bundle --two-key` (or `release_trace`) adds a boot-time systemd override only on `ops-01`. The default manifest is Support export. The controller also accepts `TEMPLATE=auto` and a private 32-byte hex `SCENARIO_SEED` for replay. These settings apply only to the first scenario of a run; each new scenario derives both from its own seed. Keep the seed and answer map on ops; the manifest carries only the authored template choice.

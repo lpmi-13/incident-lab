@@ -48,6 +48,19 @@ class Handler(BaseHTTPRequestHandler):
         os.chmod(path, 0o640)
         self.respond(200, {"artifact_id": name}, request_id)
 
+    def do_DELETE(self):
+        # The controller clears every artifact before it installs a new scenario.
+        request_id = self.headers.get("X-Request-ID", uuid.uuid4().hex)
+        if self.path != "/internal/artifacts" or not hmac.compare_digest(
+                self.headers.get("X-Lab-Admin", ""), self.admin_token):
+            return self.respond(403, {"error": "forbidden"}, request_id)
+        removed = 0
+        if self.directory.exists():
+            for path in self.directory.glob("*.json"):
+                path.unlink(missing_ok=True)
+                removed += 1
+        self.respond(200, {"removed": removed}, request_id)
+
     def do_GET(self):
         request_id = self.headers.get("X-Request-ID", uuid.uuid4().hex)
         if self.path == "/healthz":

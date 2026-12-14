@@ -74,3 +74,34 @@ def test_deleted_service_key_can_be_replaced_from_tombstone(store):
     replacement = store.replacement("old", "repair1")
     assert store.authenticate(replacement["secret"], "request2")["credential_id"] == replacement["credential_id"]
     assert store.roster("old")[0]["state"] == "revoked"
+
+
+def test_replacing_bootstrap_starts_a_clean_world(store):
+    first = {"tenants": [{"tenant_id": "t1", "name": "Tenant"}],
+             "principals": [{"principal_id": "p1", "display_name": "Ada",
+                             "kind": "human", "tenant_id": "t1"}],
+             "credentials": [{"credential_id": "old", "principal_id": "p1",
+                              "name": "support", "secret": "cil_old", "scopes": ["exports:write"]}]}
+    store.bootstrap(first, "bootstrap1")
+    actor = store.authenticate("cil_old", "request1")
+    store.business(actor, "export", "t1", 1000, "request1")
+    with pytest.raises(ValueError):
+        store.bootstrap(first, "bootstrap2")  # An ordinary bootstrap never overwrites a world.
+    second = {"replace": True,
+              "tenants": [{"tenant_id": "t2", "name": "Other"}],
+              "principals": [{"principal_id": "p2", "display_name": "Bo",
+                              "kind": "service", "tenant_id": "t2"}],
+              "credentials": [{"credential_id": "new", "principal_id": "p2",
+                               "name": "primary", "secret": "cil_new", "scopes": ["catalog:read"]}]}
+    assert store.bootstrap(second, "bootstrap3") == {"principals": 1, "credentials": 1}
+    assert store.authenticate("cil_old", "request2") is None
+    assert store.authenticate("cil_new", "request3")["credential_id"] == "new"
+    with store.connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) AS n FROM exports")
+        assert cur.fetchone()["n"] == 0
+        cur.execute("SELECT count(*) AS n FROM audit_events WHERE credential_id='old'")
+        assert cur.fetchone()["n"] == 0
+        cur.execute("SELECT event_id FROM audit_events LIMIT 1")
+        event_id = cur.fetchone()["event_id"]
+        with pytest.raises(psycopg.Error):
+            cur.execute("DELETE FROM audit_events WHERE event_id=%s", (event_id,))

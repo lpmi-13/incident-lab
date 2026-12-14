@@ -2,6 +2,8 @@
 
 import json
 import os
+import signal
+import sys
 import time
 import uuid
 from urllib.error import HTTPError, URLError
@@ -9,6 +11,8 @@ from urllib.request import Request, urlopen
 
 
 def main():
+    # PID 1 in its container: exit promptly on SIGTERM instead of waiting to be killed.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     service = os.environ["SERVICE_NAME"]
     endpoint = os.environ.get("API_URL", "http://platform-api:8000")
     path, method = {"checkout": ("/v1/orders", "POST"),

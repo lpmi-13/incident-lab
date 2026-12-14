@@ -88,14 +88,19 @@
     </details>
 
     <section class="full session">
-      <p id="notice" class="small"></p>
-      <button id="end" class="text-button">End exercise and reveal debrief</button>
+      <p class="small"><span id="scenario-number">Scenario 1</span>. <span id="notice"></span></p>
+      <div class="session-actions">
+        <button id="end" class="text-button">End exercise and reveal debrief</button>
+        <button id="new-scenario" class="text-button" data-new-scenario>Start a new scenario</button>
+      </div>
     </section>
 
     <section class="card full" id="debrief" hidden>
       <h2>Debrief</h2>
       <pre id="debrief-body"></pre>
       <p>Explain how the request, authenticated key, effective scope, leak artifact, and containment result fit together.</p>
+      <button type="button" data-new-scenario>Start a new scenario</button>
+      <p class="small">A new scenario uses a fresh seed. Its incident, credentials, and logs replace this one's.</p>
     </section>
   </main>
   <footer class="wrap">All identities, secrets, traffic, and addresses in this exercise are synthetic and confined to the playground.</footer>

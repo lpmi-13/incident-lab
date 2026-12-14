@@ -10,6 +10,7 @@ import random
 import re
 import secrets
 import base64
+import shutil
 import subprocess
 import threading
 import time
@@ -139,14 +140,37 @@ def make_scenario(seed: bytes, template="support_export", two_key=False) -> dict
             "last_attack_success": None, "completed_at": None}
 
 
+TEMPLATES = ("support_export", "worker_bundle", "release_trace")
+TWO_KEY_TEMPLATES = ("worker_bundle", "release_trace")
+NAMESPACE = "incident-lab"
+# Every Kubernetes object a scenario creates carries this label so a reset can remove it.
+SCENARIO_LABEL = "incident-lab/scenario-artifact"
+# Restarted on reset so `kubectl logs` starts clean and clients load their new bindings at once.
+RESTART_ON_RESET = ("platform-api", "checkout", "invoice", "catalog", "export")
+
+
+def choose_variant(seed: bytes) -> tuple[str, bool]:
+    """Pick a template and the number of exposed keys from a new scenario's seed."""
+    rng = random.Random(int.from_bytes(hashlib.sha256(b"variant" + seed).digest(), "big"))
+    template = rng.choice(TEMPLATES)
+    return template, template in TWO_KEY_TEMPLATES and rng.random() < 0.5
+
+
 class Controller:
     def __init__(self, *, app_url, edge_url, diagnostics_url, admin_token, state_path,
                  baseline_seconds=0, retry_seconds=30, stable_seconds=15, log_url=None,
-                 kubeconfig=None, template="support_export", two_key=False, seed=None):
+                 kubeconfig=None, template="support_export", two_key=False, seed=None,
+                 log_storage=None, log_service="victoria-logs", manifest_dir=None,
+                 log_flush_seconds=3, provision_retry_seconds=5):
         self.app_url, self.edge_url, self.diagnostics_url = app_url, edge_url, diagnostics_url
         self.admin_token = admin_token
         self.log_url = log_url
         self.kubeconfig = kubeconfig
+        self.log_storage = log_storage
+        self.log_service = log_service
+        self.manifest_dir = manifest_dir
+        self.log_flush_seconds = log_flush_seconds
+        self.provision_retry_seconds = provision_retry_seconds
         self.state_path = Path(state_path)
         self.baseline_seconds = baseline_seconds
         self.retry_seconds = retry_seconds
@@ -158,15 +182,14 @@ class Controller:
         else:
             seed_bytes = bytes.fromhex(seed) if seed else secrets.token_bytes(32)
             chosen = random.Random(int.from_bytes(seed_bytes, "big")).choice(
-                ["support_export", "worker_bundle", "release_trace"]) if template == "auto" else template
+                list(TEMPLATES)) if template == "auto" else template
             self.state = make_scenario(seed_bytes, chosen, two_key)
-            status, _, _ = call(app_url, "/internal/bootstrap", method="POST", token=admin_token,
-                                data={k: self.state[k] for k in ("tenants", "principals", "credentials")})
-            if status != 200:
-                raise RuntimeError("identity bootstrap failed")
+            self.state.update(phase="provisioning", scenario_number=1)
             self.save()
-        if self.kubeconfig and not self.state.get("bindings_initialized"):
-            self.bind_services()
+        if self.state["phase"] == "provisioning" and not self.state.get("reset"):
+            # The first scenario provisions before the Room serves; a failure exits so systemd
+            # retries with the same saved seed. Later scenarios provision in the loop instead.
+            self.provision()
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
@@ -180,36 +203,129 @@ class Controller:
     def key(self, credential_id):
         return next(c for c in self.state["credentials"] if c["credential_id"] == credential_id)
 
-    def bind_services(self):
+    def kubectl(self, *args, stdin=None, timeout=20):
         env = {**os.environ, "KUBECONFIG": self.kubeconfig}
+        try:
+            return subprocess.run(["kubectl", *args], input=stdin, env=env, capture_output=True,
+                                  check=True, timeout=timeout).stdout
+        except (OSError, subprocess.SubprocessError) as exc:
+            # Never include command output: binding manifests carry raw synthetic keys.
+            raise RuntimeError("kubectl " + args[0] + " unavailable") from exc
+
+    def bind_services(self, restart=False):
+        bindings = []
         for service, cid in self.state["bindings"].items():
             key = self.key(cid)
             tenant = next(p["tenant_id"] for p in self.state["principals"]
                           if p["principal_id"] == key["principal_id"])
-            values = {name: base64.b64encode(value.encode()).decode() for name, value in
-                      {"secret": key["secret"], "tenant_id": tenant, "credential_id": cid}.items()}
-            command = ["kubectl", "-n", "incident-lab", "patch", "secret", service + "-key",
-                       "--type=merge", "-p", json.dumps({"data": values})]
-            try:
-                subprocess.run(command, env=env, capture_output=True, check=True, timeout=15)
-            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-                raise RuntimeError("service binding initialization unavailable") from exc
-        self.state["bindings_initialized"] = True
+            bindings.append({"apiVersion": "v1", "kind": "Secret",
+                             "metadata": {"name": service + "-key", "namespace": NAMESPACE},
+                             "type": "Opaque",
+                             "stringData": {"secret": key["secret"], "tenant_id": tenant,
+                                            "credential_id": cid}})
+        # Apply rather than patch, so a binding deleted during the last scenario is recreated.
+        self.kubectl("apply", "-f", "-", stdin=json.dumps(
+            {"apiVersion": "v1", "kind": "List", "items": bindings}).encode())
+        if restart:
+            deployments = ["deployment/" + name for name in RESTART_ON_RESET]
+            self.kubectl("-n", NAMESPACE, "rollout", "restart", *deployments)
+            for deployment in deployments:
+                self.kubectl("-n", NAMESPACE, "rollout", "status", deployment, "--timeout=90s",
+                             timeout=100)
+
+    def provision(self):
+        """Install the saved scenario. Every step is idempotent, so a failure is retried whole."""
+        reset = bool(self.state.get("reset"))
+        if reset:
+            self.clear_scenario_artifacts()
+            self.restore_workloads()
+        status, _, _ = call(self.app_url, "/internal/bootstrap", method="POST", token=self.admin_token,
+                            data={**{k: self.state[k] for k in ("tenants", "principals", "credentials")},
+                                  "replace": True})
+        if status != 200:
+            raise RuntimeError("identity bootstrap failed")
+        if self.kubeconfig:
+            self.bind_services(restart=reset)
+        if reset:
+            self.wipe_logs()
+        self.state["phase"] = "ready"
+        self.state.pop("reset", None)
         self.save()
+
+    def clear_scenario_artifacts(self):
+        status, _, _ = call(self.diagnostics_url, "/internal/artifacts", method="DELETE",
+                            token=self.admin_token)
+        if status != 200:
+            raise RuntimeError("artifact cleanup failed")
+        if self.kubeconfig:
+            self.kubectl("-n", NAMESPACE, "delete", "job,secret", "-l", SCENARIO_LABEL + "=true",
+                         "--ignore-not-found", "--wait=false")
+
+    def restore_workloads(self):
+        # Undo learner changes to the platform and client Deployments (deleted, scaled, edited).
+        if self.kubeconfig and self.manifest_dir and Path(self.manifest_dir).is_dir():
+            self.kubectl("apply", "-f", str(self.manifest_dir), timeout=60)
+
+    def wipe_logs(self):
+        """Start the new scenario with an empty log index."""
+        if not (self.log_url and self.log_storage):
+            return
+        storage = Path(self.log_storage)
+        if not storage.is_absolute() or len(storage.parts) < 3:
+            raise RuntimeError("refusing to clear an unsafe log storage path")
+        time.sleep(self.log_flush_seconds)  # Let forwarders ship lines from the old clients first.
+        self.systemctl("stop")
+        if storage.exists():
+            for child in storage.iterdir():
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+        self.systemctl("start")
+        deadline = time.time() + 30
+        while not self.log_store_healthy():
+            if time.time() > deadline:
+                raise RuntimeError("log store did not restart")
+            time.sleep(0.5)
+
+    def systemctl(self, action):
+        try:
+            subprocess.run(["systemctl", action, self.log_service], capture_output=True,
+                           check=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError("log store " + action + " failed") from exc
+
+    def log_store_healthy(self):
+        try:
+            with urlopen(self.log_url + "/health", timeout=2) as response:
+                return response.status == 200
+        except (URLError, OSError):
+            return False
+
+    def new_scenario(self):
+        """Discard the current scenario and queue a fresh seed for the loop to provision."""
+        with self.lock:
+            if self.state["phase"] != "provisioning":
+                seed = secrets.token_bytes(32)
+                template, two_key = choose_variant(seed)
+                number = int(self.state.get("scenario_number", 1)) + 1
+                self.state = make_scenario(seed, template, two_key)
+                self.state.update(phase="provisioning", reset=True, scenario_number=number)
+                self.save()
+            return self.public_status()
 
     def create_release_job(self, artifact_id, content):
         name = "release-" + artifact_id.split("_", 1)[1]
         event_id = str(uuid.uuid4())
-        trace_secret = {"apiVersion": "v1", "kind": "Secret",
-                        "metadata": {"name": name, "namespace": "incident-lab"},
+        metadata = {"name": name, "namespace": NAMESPACE, "labels": {SCENARIO_LABEL: "true"}}
+        trace_secret = {"apiVersion": "v1", "kind": "Secret", "metadata": metadata,
                         "type": "Opaque", "stringData": {"trace": content}}
         script = ("import json,pathlib,datetime; "
                   "print(json.dumps({'timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),"
                   "'stream':'release-trace','service':'deployment-job','event':'verbose_trace',"
                   f"'event_id':{event_id!r},'artifact_id':{artifact_id!r},"
                   "'content':pathlib.Path('/run/trace/trace').read_text()}),flush=True)")
-        job = {"apiVersion": "batch/v1", "kind": "Job",
-               "metadata": {"name": name, "namespace": "incident-lab"},
+        job = {"apiVersion": "batch/v1", "kind": "Job", "metadata": metadata,
                "spec": {"ttlSecondsAfterFinished": 3600,
                         "template": {"spec": {"restartPolicy": "Never",
                                               "securityContext": {"runAsNonRoot": True, "runAsUser": 10001},
@@ -363,9 +479,19 @@ class Controller:
         last_attack = 0.0
         last_evaluation = 0.0
         last_preflight = 0.0
+        last_provision = 0.0
         while not self.stop.wait(0.5):
             with self.lock:
                 phase = self.state["phase"]
+                if phase == "provisioning":
+                    # No scenario traffic runs until the new world is installed.
+                    if time.time() - last_provision >= self.provision_retry_seconds:
+                        last_provision = time.time()
+                        try:
+                            self.provision()
+                        except (URLError, OSError, KeyError, RuntimeError, ValueError):
+                            pass
+                    continue
                 if phase == "ready" and time.time() - last_preflight >= 5:
                     last_preflight = time.time()
                     try:
@@ -696,7 +822,8 @@ class Controller:
                               "Compare successful credit approvals and check the amount."),
         }[self.state["template"]]
         event = "credit_approved" if self.state["template"] == "release_trace" else "tenant_export"
-        result = {"phase": phase, "alert": "Elevated privileged activity needs investigation" if phase == "incident" else None,
+        result = {"phase": phase, "scenario_number": self.state.get("scenario_number", 1),
+                  "alert": "Elevated privileged activity needs investigation" if phase == "incident" else None,
                   "started_at": self.state["started_at"], "incident_at": self.state["incident_at"],
                   "logs_ready": bool(self.state.get("logs_ready")),
                   "evidence_accepted": bool(self.state.get("evidence_accepted")),
@@ -787,6 +914,11 @@ class Handler(BaseHTTPRequestHandler):
                 with self.controller.lock:
                     status, result = self.controller.rotate_human_credential(match.group(1))
                 return self.respond(status, result)
+            if self.path == "/api/scenarios":
+                # Destructive: JSON-only so a plain cross-site form cannot discard a run.
+                if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
+                    return self.respond(415, {"error": "json_required"})
+                return self.respond(202, self.controller.new_scenario())
             if self.path == "/api/start":
                 return self.respond(200, self.controller.start())
             if self.path == "/api/submit":
@@ -797,6 +929,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(200, feedback)
             if self.path == "/api/end":
                 with self.controller.lock:
+                    if self.controller.state["phase"] == "provisioning":
+                        return self.respond(409, {"error": "scenario_preparing"})
                     self.controller.state["phase"] = "ended"
                     self.controller.save()
                     return self.respond(200, self.controller.public_status())
@@ -822,6 +956,9 @@ def main():
         template=os.environ.get("TEMPLATE", "support_export"),
         two_key=os.environ.get("TWO_KEY", "false").lower() == "true",
         seed=os.environ.get("SCENARIO_SEED"),
+        log_storage=os.environ.get("LOG_STORAGE_PATH", "/var/lib/victorialogs") or None,
+        log_service=os.environ.get("LOG_SERVICE", "victoria-logs"),
+        manifest_dir=os.environ.get("MANIFEST_DIR", "/opt/incident-lab/manifests") or None,
     )
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), Handler).serve_forever()
 

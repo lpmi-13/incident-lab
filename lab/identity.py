@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -62,9 +63,15 @@ class Store:
 
     def bootstrap(self, payload, request_id):
         with self.connect() as conn, conn.cursor() as cur:
-            cur.execute("SELECT EXISTS (SELECT 1 FROM principals) AS initialized")
-            if cur.fetchone()["initialized"]:
-                raise ValueError("already initialized")
+            if payload.get("replace") is True:
+                # A new scenario replaces the whole synthetic world in one transaction. TRUNCATE
+                # does not fire the row-level audit trigger, which still blocks UPDATE and DELETE.
+                cur.execute("TRUNCATE audit_events, grants, exports, orders, credits, "
+                            "credentials, principals, tenants")
+            else:
+                cur.execute("SELECT EXISTS (SELECT 1 FROM principals) AS initialized")
+                if cur.fetchone()["initialized"]:
+                    raise ValueError("already initialized")
             for tenant in payload["tenants"]:
                 cur.execute("INSERT INTO tenants VALUES (%s,%s)",
                             (tenant["tenant_id"], tenant["name"]))
@@ -339,6 +346,9 @@ def main():
     Handler.store = Store(os.environ["DATABASE_URL"], os.environ["KEY_PEPPER"])
     Handler.admin_token = os.environ["LAB_ADMIN_TOKEN"]
     port = int(os.environ.get("PORT", "8000"))
+    # As a container's PID 1, Python ignores SIGTERM unless it installs a handler; without one,
+    # every rollout waits out the full termination grace period before the pod is killed.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
 
 

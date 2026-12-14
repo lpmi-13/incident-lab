@@ -5,6 +5,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -183,6 +184,50 @@ def serve(handler):
     return server, f"http://127.0.0.1:{server.server_port}"
 
 
+def edge_proxy(app_url, diag_url):
+    """A stand-in for the edge Nginx routes: diagnostics to one service, the API to the other."""
+
+    class Edge(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.forward()
+
+        def do_POST(self):
+            self.forward()
+
+        def forward(self):
+            base = diag_url if self.path.startswith("/diagnostics/") else app_url
+            length = int(self.headers.get("Content-Length", "0"))
+            data = self.rfile.read(length) if length else None
+            headers = {k: v for k, v in self.headers.items() if k.lower() in
+                       ("authorization", "x-request-id", "x-client-label", "content-type")}
+            req = Request(base + self.path, data=data, method=self.command, headers=headers)
+            try:
+                response = urlopen(req, timeout=5)
+            except HTTPError as exc:
+                response = exc
+            with response:
+                body = response.read()
+                self.send_response(response.status)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Type", "application/json")
+                if response.headers.get("X-Event-ID"):
+                    self.send_header("X-Event-ID", response.headers["X-Event-ID"])
+                self.end_headers()
+                self.wfile.write(body)
+
+    return Edge
+
+
+def reset_database(dsn):
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
+        conn.execute("CREATE SCHEMA public")
+        conn.execute(open("schema.sql", encoding="utf-8").read())
+
+
 @pytest.mark.parametrize("template,kind", [("support_export", "human"), ("worker_bundle", "service")])
 def test_room_containment_requires_evidence_and_protects_service_keys(tmp_path, monkeypatch, template, kind):
     controller = object.__new__(Controller)
@@ -276,39 +321,7 @@ def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, capsys, templa
     DiagnosticsHandler.admin_token = token
     app, app_url = serve(IdentityHandler)
     diag, diag_url = serve(DiagnosticsHandler)
-
-    class Edge(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_GET(self):
-            self.forward()
-
-        def do_POST(self):
-            self.forward()
-
-        def forward(self):
-            base = diag_url if self.path.startswith("/diagnostics/") else app_url
-            length = int(self.headers.get("Content-Length", "0"))
-            data = self.rfile.read(length) if length else None
-            headers = {k: v for k, v in self.headers.items() if k.lower() in
-                           ("authorization", "x-request-id", "x-client-label", "content-type")}
-            req = Request(base + self.path, data=data, method=self.command, headers=headers)
-            try:
-                response = urlopen(req, timeout=5)
-            except HTTPError as exc:
-                response = exc
-            with response:
-                body = response.read()
-                self.send_response(response.status)
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Content-Type", "application/json")
-                if response.headers.get("X-Event-ID"):
-                    self.send_header("X-Event-ID", response.headers["X-Event-ID"])
-                self.end_headers()
-                self.wfile.write(body)
-
-    edge, edge_url = serve(Edge)
+    edge, edge_url = serve(edge_proxy(app_url, diag_url))
     try:
         controller = Controller(app_url=app_url, edge_url=edge_url, diagnostics_url=diag_url,
                                 admin_token=token, state_path=tmp_path / "private.json",
@@ -416,9 +429,241 @@ def test_release_job_holds_leak_in_selected_secret(monkeypatch):
     controller.state = {"evidence": {}}
     controller.create_release_job("trace_1234567890", "credential cil_synthetic-secret")
     assert resources[0]["kind"] == "Secret"
+    assert all(item["metadata"]["labels"] == {controller_module.SCENARIO_LABEL: "true"}
+               for item in resources)  # A new scenario deletes both by this label.
     assert resources[0]["stringData"]["trace"] == "credential cil_synthetic-secret"
     assert resources[1]["kind"] == "Job"
     assert "cil_synthetic-secret" not in json.dumps(resources[1])
     script = resources[1]["spec"]["template"]["spec"]["containers"][0]["command"][2]
     compile(script, "release-trace-job", "exec")
     assert controller.state["evidence"]["trace"]
+
+
+def bare_controller(tmp_path, state):
+    controller = object.__new__(Controller)
+    controller.state = state
+    controller.lock = threading.RLock()
+    controller.state_path = tmp_path / "private.json"
+    return controller
+
+
+def test_variant_choice_is_seeded_and_covers_one_and_two_keys():
+    variants = {controller_module.choose_variant(bytes([i]) * 32) for i in range(60)}
+    assert {template for template, _ in variants} == set(controller_module.TEMPLATES)
+    assert ("support_export", True) not in variants  # Support export has one exposed key.
+    assert {two_key for template, two_key in variants if template == "worker_bundle"} == {False, True}
+    assert controller_module.choose_variant(b"s" * 32) == controller_module.choose_variant(b"s" * 32)
+
+
+def test_new_scenario_queues_one_fresh_seed(tmp_path):
+    controller = bare_controller(tmp_path, make_scenario(b"o" * 32))
+    controller.state["phase"] = "incident"
+    old_seed = controller.state["seed"]
+    status = controller.new_scenario()
+    assert status["phase"] == "provisioning" and status["scenario_number"] == 2
+    new_seed = controller.state["seed"]
+    assert new_seed != old_seed and controller.state["reset"] is True
+    template, two_key = controller_module.choose_variant(bytes.fromhex(new_seed))
+    assert controller.state["template"] == template
+    assert len(controller.state["target_ids"]) == (2 if two_key else 1)
+    # A second click while the reset is under way does not replace the queued scenario.
+    controller.new_scenario()
+    assert controller.state["seed"] == new_seed and controller.state["scenario_number"] == 2
+    saved = json.loads(controller.state_path.read_text())
+    assert saved["seed"] == new_seed and saved["phase"] == "provisioning"
+    assert "debrief" not in controller.public_status()
+
+
+def test_reset_provisioning_rebuilds_the_world_in_order(tmp_path, monkeypatch):
+    controller = bare_controller(tmp_path, make_scenario(b"r" * 32, "worker_bundle", True))
+    controller.state.update(phase="provisioning", reset=True, scenario_number=4)
+    controller.app_url = "http://identity.invalid"
+    controller.diagnostics_url = "http://diagnostics.invalid"
+    controller.admin_token = "private-test-token"
+    controller.kubeconfig = "/tmp/test-kubeconfig"
+    controller.manifest_dir = tmp_path / "manifests"
+    controller.manifest_dir.mkdir()
+    controller.log_url = "http://logs.invalid"
+    controller.log_storage = str(tmp_path / "var" / "victorialogs")
+    controller.log_service = "victoria-logs"
+    controller.log_flush_seconds = 0
+    storage = Path(controller.log_storage)
+    (storage / "partitions" / "20261214").mkdir(parents=True)
+    (storage / "partitions" / "20261214" / "data.bin").write_text("old scenario")
+    (storage / "flock.lock").write_text("")
+    steps = []
+
+    def fake_call(_base, path, **kwargs):
+        steps.append(("call", kwargs.get("method", "GET"), path))
+        if path == "/internal/bootstrap":
+            assert kwargs["data"]["replace"] is True
+            assert {c["credential_id"] for c in kwargs["data"]["credentials"]} == \
+                {c["credential_id"] for c in controller.state["credentials"]}
+        return 200, {}, {}
+
+    applied = []
+
+    def fake_run(command, **kwargs):
+        steps.append(tuple(command[:3]))
+        if command[:2] == ["kubectl", "apply"] and kwargs.get("input"):
+            applied.extend(json.loads(kwargs["input"])["items"])
+        return type("Result", (), {"stdout": b""})()
+
+    monkeypatch.setattr("lab.controller.call", fake_call)
+    monkeypatch.setattr(controller_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(controller, "log_store_healthy", lambda: True)
+    controller.provision()
+
+    names = [step[2] if step[0] == "call" else " ".join(step) for step in steps]
+    assert names.index("/internal/artifacts") < names.index("kubectl -n incident-lab")
+    assert names.index("kubectl apply -f") < names.index("/internal/bootstrap")
+    assert names[-2:] == ["systemctl stop victoria-logs", "systemctl start victoria-logs"]
+    assert ("call", "DELETE", "/internal/artifacts") in steps
+    commands = [" ".join(step) for step in steps if step[0] != "call"]
+    assert commands.count("kubectl -n incident-lab") == 2 + len(controller_module.RESTART_ON_RESET)
+    bound = {item["metadata"]["name"]: item["stringData"] for item in applied}
+    for service, credential_id in controller.state["bindings"].items():
+        assert bound[service + "-key"]["credential_id"] == credential_id
+        assert bound[service + "-key"]["secret"] == controller.key(credential_id)["secret"]
+    assert storage.is_dir() and not any(storage.iterdir())
+    assert controller.state["phase"] == "ready" and "reset" not in controller.state
+    assert json.loads(controller.state_path.read_text())["phase"] == "ready"
+
+
+def test_log_wipe_refuses_an_unsafe_storage_path(tmp_path, monkeypatch):
+    controller = bare_controller(tmp_path, {})
+    controller.log_url = "http://logs.invalid"
+    controller.log_storage = "/var"
+    commands = []
+    monkeypatch.setattr(controller_module.subprocess, "run", lambda command, **_: commands.append(command))
+    with pytest.raises(RuntimeError):
+        controller.wipe_logs()
+    assert not commands
+
+
+def test_failed_reset_stays_queued_and_is_retried(tmp_path):
+    controller = bare_controller(tmp_path, make_scenario(b"q" * 32))
+    controller.state.update(phase="provisioning", reset=True)
+    controller.provision_retry_seconds = 0
+    attempts = []
+
+    def provision():
+        attempts.append(controller.state["phase"])
+        if len(attempts) == 1:
+            raise RuntimeError("identity bootstrap failed")
+        controller.state["phase"] = "ready"
+
+    class TwoPasses:
+        count = 0
+
+        def wait(self, _seconds):
+            self.count += 1
+            return self.count > 2
+
+    controller.provision = provision
+    controller.stop = TwoPasses()
+    controller._loop()
+    assert attempts == ["provisioning", "provisioning"]
+    assert controller.state["phase"] == "ready"
+
+
+def test_room_starts_a_new_scenario_only_by_json(tmp_path):
+    controller = bare_controller(tmp_path, make_scenario(b"n" * 32))
+    controller.state["phase"] = "complete"
+    RoomHandler.controller = controller
+    room, room_url = serve(RoomHandler)
+    try:
+        form_post = Request(room_url + "/api/scenarios", data=b"", method="POST",
+                            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        with pytest.raises(HTTPError) as error:
+            urlopen(form_post)
+        assert error.value.code == 415 and controller.state["phase"] == "complete"
+        status, result, _ = call(room_url, "/api/scenarios", method="POST", data={})
+        assert status == 202 and result["phase"] == "provisioning" and result["scenario_number"] == 2
+        assert call(room_url, "/api/end", method="POST")[0] == 409
+        with urlopen(room_url + "/") as response:
+            assert "data-new-scenario" in response.read().decode()
+    finally:
+        room.shutdown()
+
+
+def test_diagnostics_clear_requires_the_admin_token(tmp_path):
+    DiagnosticsHandler.directory = tmp_path / "diagnostics"
+    DiagnosticsHandler.admin_token = "private-test-token"
+    diag, diag_url = serve(DiagnosticsHandler)
+    try:
+        assert call(diag_url, "/internal/artifacts/capture_abcdef1234", method="PUT",
+                    token="private-test-token",
+                    data={"content": "synthetic", "credential_ids": ["cred_x"]})[0] == 200
+        assert call(diag_url, "/internal/artifacts", method="DELETE")[0] == 403
+        assert call(diag_url, "/diagnostics/capture_abcdef1234")[0] == 200
+        status, result, _ = call(diag_url, "/internal/artifacts", method="DELETE",
+                                 token="private-test-token")
+        assert status == 200 and result["removed"] == 1
+        assert call(diag_url, "/diagnostics/capture_abcdef1234")[0] == 404
+    finally:
+        diag.shutdown()
+
+
+def seed_for(variant):
+    return next(seed for seed in (bytes([i]) * 32 for i in range(256))
+                if controller_module.choose_variant(seed) == variant)
+
+
+@pytest.mark.parametrize("variant", [
+    ("support_export", False), ("worker_bundle", False), ("worker_bundle", True),
+    ("release_trace", False), ("release_trace", True),
+])
+def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, variant):
+    dsn = os.environ.get("TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("set TEST_DATABASE_URL to a disposable PostgreSQL database")
+    reset_database(dsn)
+    monkeypatch.setattr(controller_module.secrets, "token_bytes", lambda _n: seed_for(variant))
+    token = "test-admin-token"
+    IdentityHandler.store = Store(dsn, "test-pepper-with-enough-entropy-123")
+    IdentityHandler.admin_token = token
+    DiagnosticsHandler.directory = tmp_path / "diagnostics"
+    DiagnosticsHandler.admin_token = token
+    app, app_url = serve(IdentityHandler)
+    diag, diag_url = serve(DiagnosticsHandler)
+    edge, edge_url = serve(edge_proxy(app_url, diag_url))
+    try:
+        controller = Controller(app_url=app_url, edge_url=edge_url, diagnostics_url=diag_url,
+                                admin_token=token, state_path=tmp_path / "private.json",
+                                baseline_seconds=9999, retry_seconds=9999, stable_seconds=0,
+                                seed="ab" * 32)
+        controller.stop.set()  # Drive every phase from the test, not the background loop.
+        controller.thread.join(timeout=2)
+        controller.start()
+        controller.trigger()
+        old = controller.state
+        old_secret = controller.key(old["target_ids"][0])["secret"]
+        assert call(edge_url, "/v1/auth/check", secret=old_secret)[0] == 200
+        assert call(edge_url, "/diagnostics/" + old["artifact_id"])[0] == 200
+
+        controller.new_scenario()
+        controller.provision()
+        assert controller.state["phase"] == "ready" and controller.state["scenario_number"] == 2
+        assert controller.state["seed"] != old["seed"]
+        assert controller.state["template"] == variant[0]
+        assert len(controller.state["target_ids"]) == (2 if variant[1] else 1)
+        assert call(edge_url, "/v1/auth/check", secret=old_secret)[0] == 401
+        assert call(edge_url, "/diagnostics/" + old["artifact_id"])[0] == 404
+        with psycopg.connect(dsn) as conn:
+            old_ids = [c["credential_id"] for c in old["credentials"]]
+            assert conn.execute("SELECT count(*) FROM audit_events WHERE credential_id = ANY(%s)",
+                                (old_ids,)).fetchone()[0] == 0
+            assert conn.execute("SELECT count(*) FROM credentials").fetchone()[0] == \
+                len(controller.state["credentials"])
+
+        # The fresh scenario runs end to end on the replaced world.
+        controller.seed_context()
+        controller.start()
+        controller.trigger()
+        assert controller.state["phase"] == "incident"
+        assert controller.state["evidence"]["action"] and controller.state["evidence"]["leak"]
+    finally:
+        edge.shutdown()
+        diag.shutdown()
+        app.shutdown()

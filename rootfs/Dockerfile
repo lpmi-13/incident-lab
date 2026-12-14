@@ -90,6 +90,8 @@ RUN tar -xzf /tmp/victoria-logs.tar.gz -C /usr/local/bin && chmod 0755 /usr/loca
     && rm /tmp/victoria-logs.tar.gz
 COPY lab /opt/incident-lab/lab
 COPY rootfs/ops/ /
+# Baseline workloads, reapplied when the learner starts a new scenario. Neither file holds secrets.
+COPY k8s/20-platform.yaml .build/client-deployments.json /opt/incident-lab/manifests/
 COPY .build/ops.env /etc/incident-lab/ops.env
 COPY .build/kubeconfig.json /etc/incident-lab/kubeconfig
 RUN set -eu; chmod 0600 /etc/incident-lab/ops.env /etc/incident-lab/kubeconfig; \

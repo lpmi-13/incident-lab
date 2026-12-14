@@ -14,6 +14,7 @@ const request = async (path, method = 'GET', body) => {
 const ids = value => value.split(',').map(x => x.trim()).filter(Boolean);
 let hintTier = 0;
 let inspectedId = null;
+let phase = null;
 
 function showCredential(row) {
   inspectedId = row.credential_id;
@@ -34,7 +35,12 @@ async function refresh() {
   try {
     const s = await request('/api/status');
     const ready = s.logs_ready && ['incident', 'complete', 'ended'].includes(s.phase);
-    el('phase').textContent = ready ? 'Evidence ready' : s.phase === 'ready' ? 'Preparing' : 'Collecting evidence';
+    const provisioning = s.phase === 'provisioning';
+    phase = s.phase;
+    el('phase').textContent = provisioning ? 'Preparing a new scenario'
+      : ready ? 'Evidence ready' : s.phase === 'ready' ? 'Preparing' : 'Collecting evidence';
+    el('scenario-number').textContent = 'Scenario ' + s.scenario_number;
+    document.querySelectorAll('[data-new-scenario]').forEach(button => { button.disabled = provisioning; });
     el('lead-message').textContent = s.lead.message;
     el('lead-instruction').textContent = s.lead.instruction;
     logsUrl.hash = '/?' + new URLSearchParams({
@@ -50,7 +56,7 @@ async function refresh() {
     el('evidence').querySelector('button').disabled = s.phase !== 'incident';
     el('contain-panel').hidden = !s.evidence_accepted;
     el('rotate-credential').disabled = s.phase !== 'incident';
-    el('end').disabled = ['ready', 'ended', 'complete'].includes(s.phase);
+    el('end').disabled = ['ready', 'ended', 'complete', 'provisioning'].includes(s.phase);
     el('verification').textContent = s.phase === 'complete'
       ? 'Rotation verified. Exercise complete.'
       : s.verification?.passed
@@ -80,6 +86,24 @@ el('end').onclick = async () => {
     refresh();
   }
 };
+
+async function startNewScenario() {
+  const inProgress = ['ready', 'baseline', 'incident'].includes(phase);
+  const question = inProgress
+    ? 'Discard this scenario and start a new one with a fresh seed? Its debrief will not be shown.'
+    : 'Start a new scenario with a fresh seed? Its incident, credentials, and logs replace this one\'s.';
+  if (!confirm(question)) return;
+  try {
+    const result = await request('/api/scenarios', 'POST', {});
+    if (result.phase !== 'provisioning') throw new Error('not started');
+    // A full reload drops hints, forms, and any replacement key shown for the old scenario.
+    location.reload();
+  } catch {
+    el('health').textContent = 'The new scenario did not start. Try again.';
+  }
+}
+
+document.querySelectorAll('[data-new-scenario]').forEach(button => { button.onclick = startNewScenario; });
 
 el('hint').onclick = async () => {
   hintTier = Math.min(3, hintTier + 1);
