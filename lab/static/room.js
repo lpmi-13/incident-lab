@@ -1,4 +1,7 @@
 const el=id=>document.getElementById(id);
+const logsUrl=new URL('/logs/',location.href);
+if(logsUrl.hostname.endsWith('.iximiuz.com'))logsUrl.protocol='https:';
+el('logs').href=logsUrl.href;
 const request=async(path,method='GET',body)=>{const response=await fetch(path,{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});return response.json()};
 let hintTier=0;
 async function refresh(){

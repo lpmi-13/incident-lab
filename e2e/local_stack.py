@@ -9,6 +9,8 @@ import json
 import subprocess
 import time
 import uuid
+from contextlib import closing
+from http.client import HTTPConnection
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -104,6 +106,11 @@ def main():
               "ghcr.io/lpmi-13/incident-lab-ops-rootfs:dev", "-lc", ops_command)
         wait_for("http://127.0.0.1:58081/healthz")
         assert get("http://127.0.0.1:58081/api/preflight")[1]["ready"]
+        with closing(HTTPConnection("127.0.0.1", 58081, timeout=5)) as connection:
+            connection.request("GET", "/logs/")
+            response = connection.getresponse()
+            assert response.status == 302 and response.getheader("Location") == "/select/vmui/"
+            response.read()
         with urlopen("http://127.0.0.1:58081/logs/", timeout=5) as response:
             assert response.status == 200 and "vmui" in response.url
         get("http://127.0.0.1:58081/api/start", method="POST")
