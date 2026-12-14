@@ -2,11 +2,11 @@
 
 This file is the local handoff record. Update it immediately after each discrete task is finished. A task is complete only when its listed check has passed. Keep unfinished work in the queue below.
 
-## Current state (2026-12-05)
+## Current state (2026-12-14)
 
 - The implementation is in this repository. The owner-only iximiuz playground is `incident-lab-2a99a5d5` at `https://labs.iximiuz.com/playgrounds/incident-lab-2a99a5d5`. Its manifest uses five neutral-name digest-pinned GHCR rootfs packages and the default Support export scenario. The superseded playground and all five superseded packages have been removed.
 - Authored live runs completed Support export one-key, Worker bundle one-key and two-key, and Release trace two-key. Live rotation, interruption, deleted-key repair, two-key failure after one containment, recovery from paused ingestion, and baseline maintenance were observed. The latest full PostgreSQL-backed suite passed (`14 passed`); the later focused mass-revocation test passed (`1 passed`).
-- The user clarified on 2026-12-05 that the remaining acceptance check is an automated start-to-remediation run, not an independent blind learner study. A fresh run of the current published playground passed that check with indexed-log discovery and exact-key remediation. The separate 35–45-minute open-browser-terminal behavior has not been measured. All repository files are currently untracked in Git; generated secrets and evidence submissions are under ignored `.build/`.
+- The user clarified on 2026-12-05 that the remaining acceptance check is an automated start-to-remediation run, not an independent blind learner study. A fresh run of the current published playground passed that check with indexed-log discovery and exact-key remediation. The separate 35–45-minute open-browser-terminal behavior has not been measured. Local Room containment and tab changes are now in the working tree; the published playground has not been updated with them. Generated secrets and evidence submissions are under ignored `.build/`.
 
 ## Completed
 
@@ -205,14 +205,29 @@ Added `tools/check_public_rootfs.py` to verify anonymous GHCR reads and exact di
 
 Read-only preparation: `gh auth status` confirms the active GitHub account is `lpmi-13` with `write:packages`; `labctl auth whoami` succeeds, `labctl` is version 0.1.116, and `labctl playground list` reported no recent runs on 2026-12-04. These checks did not create or publish anything.
 
+### 2026-12-14 — Room containment and terminal simplification
+
+- Added a Room credential panel after accepted evidence. It inspects only an identified affected key and shows owner, kind, scopes, and state without exposing secrets. Human-key revocation requires an explicit click and confirmation. Service keys remain routed to the edge terminal's binding-aware rotation command.
+- Removed the app-01 and data-01 terminal tabs from the renderer and checked-in manifest. The VMs and their services remain in the five-machine system; the edge terminal remains for service rotation, optional deeper inspection, and the platform session.
+- Updated the learner path, local stack smoke, and published-run probe to exercise Room revocation. Added HTTP coverage for evidence gating, wrong IDs, secret omission, human revocation, and service-key protection.
+- Check: `make check` passed; the full disposable PostgreSQL-backed suite passed (`24 passed`). The test database container was stopped and removed. No new ops image or remote playground update has been made.
+
+### 2026-12-14 — Rotation-only remediation check
+
+- Following the user's clarification, the Room now issues a human replacement, verifies that it authenticates, revokes the exposed old key, verifies the old key is rejected and the replacement can access the application, then shows the new value to the learner. A previously revoked human key can be repaired from its tombstone.
+- The remediation result now checks only each exposed old key and its replacement. Human replacements must have accessed the application after revocation. Service replacements must be active with preserved scopes, present in the actual Kubernetes Secret with a valid secret, and have recent successful application traffic after revocation. Evidence remains a separate requirement for exercise completion; unrelated key and general traffic checks are outside the remediation result.
+- Updated the existing human CLI rotation to verify the replacement before and after revoking the old key. The local and published-run probes now use Room rotation.
+- Check: `make check` and the disposable PostgreSQL-backed suite passed (`27 passed`). The test database container was stopped and removed. No image or remote playground update has been made.
+
 ## Queue
 
-- No remaining work for the user-requested automated start-to-remediation check. A blind human usability study and 35–45-minute open-browser-terminal observation remain unperformed and are not part of this automated acceptance check.
+- Build and publish the updated ops image, pin its digest in the owner-only playground manifest, update the remote playground, and run a fresh live browser check before treating the new Room control as published.
+- A blind human usability study and 35–45-minute open-browser-terminal observation remain unperformed and are separate from the automated acceptance check.
 
 ## Handoff rules
 
 - Read the plan and this ledger first.
-- Keep the controller seed, master copy of raw keys, and answer map only on `ops-01` at runtime. Distribute individual raw values only to their service binding or the selected leak artifact/Job trace. Learner API responses and ordinary logs contain IDs, never raw secrets.
+- Keep the controller seed, master copy of initial raw keys, and answer map only on `ops-01` at runtime. Distribute initial raw values only to their service binding or the selected leak artifact/Job trace. The new human replacement value is shown to the learner by the Room or CLI; ordinary logs and roster responses contain IDs, never raw secrets.
 - Do not mark a live playground test or blind run complete until it has actually happened.
 
 ## Next actions

@@ -22,7 +22,8 @@ def test_private_five_vm_envelope(tmp_path):
     assert sum(mib(m["resources"]["ramSize"]) for m in machines.values()) == 8192
     assert machines["ops-01"]["noSSH"] is True
     assert spec["accessControl"] == {"canList": ["owner"], "canRead": ["owner"], "canStart": ["owner"]}
-    assert {tab["machine"] for tab in spec["tabs"]} == {"ops-01", "edge-01", "app-01", "data-01"}
+    assert {tab["machine"] for tab in spec["tabs"]} == {"ops-01", "edge-01"}
+    assert "logs_ready" in spec["initTasks"]["wait_for_room"]["run"]
 
 
 def test_private_variant_is_baked_before_ops_boot(tmp_path):

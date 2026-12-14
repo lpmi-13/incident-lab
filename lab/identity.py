@@ -162,7 +162,7 @@ class Store:
                 JOIN principals p USING (principal_id)
                 WHERE c.credential_id=%s FOR UPDATE OF c""", (credential_id,))
             old = cur.fetchone()
-            if not old or (old["state"] != "active" and old["kind"] != "service"):
+            if not old or old["state"] not in ("active", "revoked"):
                 raise KeyError(credential_id)
             new_credential_id, secret = new_id("cred"), new_secret()
             cur.execute("""INSERT INTO credentials

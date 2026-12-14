@@ -49,6 +49,19 @@ def test_exact_key_revocation_and_rotation(store):
             cur.execute("DELETE FROM audit_events WHERE event_id=%s", (uuid.UUID(result["event_id"]),))
 
 
+def test_revoked_human_key_can_still_be_replaced(store):
+    store.bootstrap({"tenants": [{"tenant_id": "t1", "name": "Tenant"}],
+                     "principals": [{"principal_id": "p1", "display_name": "Ada",
+                                     "kind": "human", "tenant_id": "t1"}],
+                     "credentials": [{"credential_id": "old", "principal_id": "p1",
+                                      "name": "support", "secret": "cil_old",
+                                      "scopes": ["exports:write"]}]}, "bootstrap1")
+    store.revoke("old", "revocation1")
+    replacement = store.replacement("old", "repair1")
+    assert store.authenticate(replacement["secret"], "request1")["credential_id"] == replacement["credential_id"]
+    assert store.authenticate("cil_old", "request2") is None
+
+
 def test_deleted_service_key_can_be_replaced_from_tombstone(store):
     payload = {"tenants": [{"tenant_id": "t1", "name": "Tenant"}],
                "principals": [{"principal_id": "svc1", "display_name": "export worker",

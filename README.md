@@ -20,7 +20,7 @@ rtk labctl cp -m edge-01 tools/live_e2e.py RUN_ID:/tmp/live_e2e.py
 rtk labctl ssh -m edge-01 -u root RUN_ID -- python3 /tmp/live_e2e.py
 ```
 
-Replace `RUN_ID` with the ID printed by the first command. The probe discovers evidence from indexed logs, identifies the exact key through `keys` commands, submits it to the Room, revokes the key, and waits for healthy completion. It does not inspect private controller state or print raw key values. It checks the log UI route over HTTP; it does not exercise browser interaction or a long open-terminal session.
+Replace `RUN_ID` with the ID printed by the first command. The probe discovers evidence from indexed logs, identifies the exact key through `keys` commands, submits it to the Room, rotates the key through the Room API, and waits for healthy completion. It does not inspect private controller state or print raw key values. It checks the log UI route over HTTP; it does not exercise browser interaction or a long open-terminal session.
 
 ## Build for a private substrate spike
 
@@ -34,7 +34,7 @@ The manifest asks for five 1-vCPU VMs and 8 GiB total RAM, matching the locally 
 
 ## Learner path
 
-Open the Room tab, then keep the edge terminal open. Use the VictoriaLogs browser and `sudo keys list`, `sudo keys show ID`, and `sudo keys history ID`. Submit exact credential and event IDs to the Room. For a human key use `sudo keys revoke ID` or `sudo keys delete ID`; service rotation uses `sudo keys rotate ID` and updates its Kubernetes binding before revoking the old key.
+Open the Room tab and keep the edge terminal open for the platform session. The incident starts automatically after service checks. In the Room and log browser, compare successful actions, follow a request ID to its credential, trace artifact access and effective privilege, then submit the exact credential and event IDs. Once the evidence is accepted, inspect the credential in the Room and rotate a human key there; save the replacement value shown by the Room. An in-use service key requires `sudo keys rotate ID` in the edge terminal; that command updates its Kubernetes binding and verifies the replacement before revoking the old key. The edge terminal also offers optional `sudo keys list`, `show`, and `history` commands for deeper inspection. The app and data machines remain part of the system but have no learner terminal tabs.
 
 The room reveals the seed and answer chain only after success or explicit exercise end. The [ledger](LEDGER.md) records completed work and remaining validation.
 

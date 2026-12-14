@@ -95,9 +95,10 @@ def main():
     if args.resume:
         assert phase == "incident", "incident required for resume"
     else:
-        assert phase == "ready", "fresh run required"
-        assert room("/api/start", {})["phase"] == "baseline"
-        wait_for(lambda: room("/api/status")["phase"] == "incident", 210, "incident")
+        assert phase in ("ready", "baseline", "incident"), "active exercise required"
+    status = wait_for(lambda: (s if (s := room("/api/status"))["phase"] == "incident" and s["logs_ready"] else None),
+                      210, "indexed incident lead")
+    assert status["lead"]["query"], "log lead missing"
     evidence = wait_for(evidence_from_logs, 60, "indexed action, leak and privilege evidence")
     credential_id = evidence["credential_id"]
 
@@ -122,8 +123,12 @@ def main():
                                                    "leak": [evidence["leak_id"]],
                                                    "privilege": [evidence["privilege_id"]]}})
     assert submitted["accepted"], submitted["missing_categories"]
-    assert keys("revoke", credential_id)["state"] == "revoked"
+    inspected = room("/api/credentials/" + credential_id)
+    assert inspected["kind"] == "human" and inspected["state"] == "active"
+    rotated = room("/api/credentials/" + credential_id + "/rotate", {})
+    assert rotated["state"] == "revoked" and rotated["replacement_id"] != credential_id
     assert keys("show", credential_id)["state"] == "revoked"
+    assert keys("show", rotated["replacement_id"])["state"] == "active"
     assert all(keys("show", item["credential_id"])["state"] == "active" for item in unaffected)
 
     finished = wait_for(lambda: (status if (status := room("/api/status"))["phase"] == "complete" else None),

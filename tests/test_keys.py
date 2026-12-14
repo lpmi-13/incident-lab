@@ -28,3 +28,24 @@ def test_interrupted_service_rotation_keeps_secret_out_of_error(monkeypatch, cap
     assert base64.b64encode(replacement["secret"].encode()).decode() not in error
     assert "old key remains active" in error
     assert all(not path.endswith("/revoke") for _, path in calls)
+
+
+def test_unusable_human_replacement_keeps_old_key_active(monkeypatch, capsys):
+    old = {"credential_id": "cred_old", "principal_id": "user_1", "kind": "human",
+           "state": "active"}
+    replacement = {"credential_id": "cred_new", "secret": "cil_synthetic_new_secret"}
+    calls = []
+
+    def fake_api(method, path, data=None):
+        calls.append((method, path))
+        return old if path == "/admin/keys/cred_old" else replacement
+
+    def fail_verify(_replacement):
+        raise RuntimeError("unusable")
+
+    monkeypatch.setattr(keys, "api", fake_api)
+    monkeypatch.setattr(keys, "verify_human_replacement", fail_verify)
+    with pytest.raises(SystemExit):
+        keys.main(["rotate", "cred_old"])
+    assert all(not path.endswith("/revoke") for _, path in calls)
+    assert "old key remains active" in capsys.readouterr().err

@@ -58,6 +58,15 @@ def rotate_service(old, replacement):
         raise RuntimeError("replacement verification failed; old key remains active")
 
 
+def verify_human_replacement(replacement):
+    check = Request(os.environ.get("KEYS_EDGE_URL", "http://edge-01") + "/v1/auth/check",
+                    headers={"Authorization": "Bearer " + replacement["secret"]})
+    with urlopen(check, timeout=8) as response:
+        verified = json.loads(response.read())
+    if verified.get("credential_id") != replacement["credential_id"]:
+        raise RuntimeError("replacement key was not accepted")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="keys", description="Inspect and manage API credentials")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -90,8 +99,19 @@ def main(argv=None):
                 raise SystemExit(1)
         else:
             print("New human key value (shown once): " + replacement["secret"])
+            try:
+                verify_human_replacement(replacement)
+            except (OSError, ValueError, RuntimeError):
+                print("Replacement verification failed; old key remains active.", file=sys.stderr)
+                raise SystemExit(1)
         if old["state"] == "active":
             api("POST", "/admin/keys/" + args.credential_id + "/revoke")
+        if old["kind"] == "human":
+            try:
+                verify_human_replacement(replacement)
+            except (OSError, ValueError, RuntimeError):
+                print("Replacement verification failed after old-key revocation.", file=sys.stderr)
+                raise SystemExit(1)
         print(f"Rotated {args.credential_id} to {replacement['credential_id']}")
 
 

@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import random
+import re
 import secrets
 import base64
 import subprocess
@@ -140,7 +141,7 @@ def make_scenario(seed: bytes, template="support_export", two_key=False) -> dict
 
 class Controller:
     def __init__(self, *, app_url, edge_url, diagnostics_url, admin_token, state_path,
-                 baseline_seconds=120, retry_seconds=30, stable_seconds=15, log_url=None,
+                 baseline_seconds=0, retry_seconds=30, stable_seconds=15, log_url=None,
                  kubeconfig=None, template="support_export", two_key=False, seed=None):
         self.app_url, self.edge_url, self.diagnostics_url = app_url, edge_url, diagnostics_url
         self.admin_token = admin_token
@@ -231,20 +232,73 @@ class Controller:
             raise RuntimeError("release trace job unavailable") from exc
         self.state["evidence"]["trace"] = event_id
 
-    def log_seen(self, request_id):
+    def log_seen(self, value, field="request_id"):
         if not self.log_url:
             return True  # Local HTTP tests have no VictoriaLogs instance.
-        query = urlencode({"query": f'request_id:"{request_id}"'})
+        query = urlencode({"query": f'{field}:"{value}"'})
         url = self.log_url + "/select/logsql/query?" + query
         for _ in range(6):
             try:
                 with urlopen(url, timeout=3) as response:
-                    if request_id.encode() in response.read():
+                    if value.encode() in response.read():
                         return True
             except (URLError, OSError):
                 pass
             time.sleep(0.5)
         return False
+
+    def evidence_indexed(self):
+        evidence = self.state["evidence"]
+        context = self.state.get("context_event_ids", [])
+        if not context or not all(evidence.get(name) for name in ("action", "leak", "privilege")):
+            return False
+        event_ids = [*context, evidence["action"], evidence["leak"], *evidence["privilege"]]
+        if evidence.get("trace"):
+            event_ids.append(evidence["trace"])
+        return all(self.log_seen(event_id, "event_id") for event_id in event_ids)
+
+    def seed_context(self):
+        operation = self.state["operation"]
+        scope = "exports:write" if operation == "export" else "credits:write"
+        path = "/v1/exports" if operation == "export" else "/v1/credits"
+        key = next(c for c in self.state["credentials"] if scope in c["scopes"]
+                   and c["credential_id"] not in self.state["target_ids"]
+                   and c.get("state", "active") == "active" and not c.get("expires_at"))
+        tenant_id = next(p["tenant_id"] for p in self.state["principals"]
+                         if p["principal_id"] == key["principal_id"])
+        event_ids = []
+        for _ in range(2):
+            data = {"tenant_id": tenant_id}
+            if operation == "credit":
+                data["amount_cents"] = 1000
+            else:
+                data["row_count"] = 1200
+            status, result, _ = call(self.edge_url, path, method="POST", data=data,
+                                     secret=key["secret"], request_id=uuid.uuid4().hex)
+            if status != 200 or not result.get("event_id"):
+                raise RuntimeError("comparison activity unavailable")
+            event_ids.append(result["event_id"])
+        self.state["context_event_ids"] = event_ids
+        self.save()
+
+    def preflight_checks(self):
+        checks = {}
+        checks["credential_api"] = call(self.app_url, "/healthz")[0] == 200
+        checks["diagnostics"] = call(self.diagnostics_url, "/healthz")[0] == 200
+        sample = self.state["credentials"][0]
+        request_id = uuid.uuid4().hex
+        checks["customer_journey"] = call(self.edge_url, "/v1/catalog",
+                                          secret=sample["secret"], request_id=request_id)[0] == 200
+        checks["log_ingestion"] = self.log_seen(request_id)
+        if self.kubeconfig:
+            health_status, health, _ = call(self.app_url, "/admin/service-health",
+                                            token=self.admin_token)
+            roster_status, roster, _ = call(self.app_url, "/admin/keys",
+                                            token=self.admin_token)
+            actual = {row["credential_id"]: row for row in roster.get("keys", [])}
+            checks["service_bindings"] = (health_status == 200 and roster_status == 200 and
+                                           self.bindings_healthy(actual, health.get("services", [])))
+        return checks
 
     def start(self):
         with self.lock:
@@ -308,15 +362,26 @@ class Controller:
         last_background = 0.0
         last_attack = 0.0
         last_evaluation = 0.0
+        last_preflight = 0.0
         while not self.stop.wait(0.5):
             with self.lock:
                 phase = self.state["phase"]
+                if phase == "ready" and time.time() - last_preflight >= 5:
+                    last_preflight = time.time()
+                    try:
+                        if all(self.preflight_checks().values()):
+                            self.seed_context()
+                            self.start()
+                            phase = "baseline"
+                    except (URLError, OSError, KeyError, RuntimeError, ValueError):
+                        pass
                 if phase == "baseline":
                     try:
                         self.maintain_baseline()
                     except (URLError, OSError, KeyError, RuntimeError, ValueError):
                         pass
-                if phase == "baseline" and time.time() - datetime.fromisoformat(self.state["started_at"]).timestamp() >= self.baseline_seconds + self.state["timing_jitter"]:
+                delay = self.baseline_seconds + (self.state["timing_jitter"] if self.baseline_seconds else 0)
+                if phase == "baseline" and time.time() - datetime.fromisoformat(self.state["started_at"]).timestamp() >= delay:
                     try:
                         self.trigger()
                     except (URLError, OSError, RuntimeError, ValueError):
@@ -331,6 +396,10 @@ class Controller:
                 if phase == "incident" and time.time() - last_evaluation >= 5:
                     self.evaluate()
                     last_evaluation = time.time()
+                if phase == "incident" and not self.state.get("logs_ready") and self.state["evidence"].get("action"):
+                    self.state["logs_ready"] = self.evidence_indexed()
+                    if self.state["logs_ready"]:
+                        self.save()
 
     def background(self):
         # Deterministic cohort order, varied request IDs and realistic rejected traffic.
@@ -392,6 +461,7 @@ class Controller:
         self.state["phase"] = "incident"
         self.state["incident_at"] = utcnow().isoformat()
         self.attack()
+        self.state["logs_ready"] = self.evidence_indexed()
         self.save()
 
     def attack(self):
@@ -435,6 +505,69 @@ class Controller:
                 missing.append(name + " evidence")
         return {"accepted": not missing, "missing_categories": missing}
 
+    def credential_for_containment(self, credential_id):
+        if (self.state["phase"] not in ("incident", "complete") or
+                not self.state.get("evidence_accepted")):
+            return 409, {"error": "submit_evidence_first"}
+        if credential_id not in self.state["target_ids"]:
+            return 404, {"error": "credential_not_in_accepted_evidence"}
+        try:
+            status, row, _ = call(self.app_url, "/admin/keys/" + credential_id,
+                                  token=self.admin_token)
+        except (URLError, OSError):
+            return 503, {"error": "credential_unavailable"}
+        if status != 200:
+            return 503, {"error": "credential_unavailable"}
+        return 200, {field: row[field] for field in
+                     ("credential_id", "display_name", "kind", "name", "state", "scopes")}
+
+    def rotate_human_credential(self, credential_id):
+        if self.state["phase"] != "incident":
+            return 409, {"error": "incident_not_active"}
+        status, row = self.credential_for_containment(credential_id)
+        if status != 200:
+            return status, row
+        if row["kind"] != "human":
+            return 409, {"error": "service_requires_rotation"}
+        if row["state"] not in ("active", "revoked"):
+            return 409, {"error": "credential_not_active"}
+        rotations = self.state.setdefault("human_rotations", {})
+        replacement = rotations.get(credential_id)
+        try:
+            if replacement:
+                status, current, _ = call(self.app_url, "/admin/keys/" + replacement["credential_id"],
+                                           token=self.admin_token)
+                if status != 200 or current.get("state") != "active":
+                    replacement = None
+            if not replacement:
+                status, replacement, _ = call(self.app_url, "/admin/keys/" + credential_id +
+                                               "/replacement", method="POST", token=self.admin_token)
+                if status != 200:
+                    return 503, {"error": "replacement_unavailable"}
+                rotations[credential_id] = replacement
+                self.save()
+            status, identity, _ = call(self.edge_url, "/v1/auth/check",
+                                       secret=replacement["secret"])
+            if status != 200 or identity.get("credential_id") != replacement["credential_id"]:
+                return 503, {"error": "replacement_unavailable"}
+            if row["state"] == "active":
+                status, _, _ = call(self.app_url, "/admin/keys/" + credential_id + "/revoke",
+                                     method="POST", token=self.admin_token)
+                if status != 200:
+                    status, current, _ = call(self.app_url, "/admin/keys/" + credential_id,
+                                               token=self.admin_token)
+                    if status != 200 or current.get("state") != "revoked":
+                        return 503, {"error": "revocation_unavailable"}
+            old_status, _, _ = call(self.edge_url, "/v1/auth/check", secret=self.key(credential_id)["secret"])
+            new_status, _, _ = call(self.edge_url, "/v1/catalog", secret=replacement["secret"])
+            if old_status != 401 or new_status != 200:
+                return 503, {"error": "rotation_verification_unavailable"}
+        except (URLError, OSError):
+            return 503, {"error": "rotation_unavailable"}
+        return 200, {"credential_id": credential_id, "state": "revoked",
+                     "replacement_id": replacement["credential_id"],
+                     "replacement_secret": replacement["secret"]}
+
     def bindings_healthy(self, actual, services):
         recent = {row["credential_id"]: row["last_success"] for row in services}
         for original_id in self.state["bindings"].values():
@@ -449,6 +582,34 @@ class Controller:
                        for cid in lineage if (row := actual.get(cid))):
                 return False
         return True
+
+    def service_binding_uses(self, service, credential_id):
+        if not self.kubeconfig:
+            return False
+        env = {**os.environ, "KUBECONFIG": self.kubeconfig}
+        try:
+            output = subprocess.run(
+                ["kubectl", "-n", "incident-lab", "get", "secret", service + "-key", "-o", "json"],
+                env=env, capture_output=True, check=True, timeout=10).stdout
+            values = json.loads(output)["data"]
+            bound_id = base64.b64decode(values["credential_id"], validate=True).decode()
+            bound_secret = base64.b64decode(values["secret"], validate=True).decode()
+            if bound_id != credential_id:
+                return False
+            status, identity, _ = call(self.edge_url, "/v1/auth/check", secret=bound_secret)
+            return status == 200 and identity.get("credential_id") == credential_id
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired,
+                KeyError, ValueError, UnicodeDecodeError):
+            return False
+
+    @staticmethod
+    def used_after(stamp, revoked_at, *, recent=False):
+        if not stamp or not revoked_at:
+            return False
+        used = datetime.fromisoformat(stamp)
+        revoked = datetime.fromisoformat(revoked_at)
+        age = (utcnow() - used).total_seconds()
+        return used > revoked and (not recent or 0 <= age < 20)
 
     def evaluate(self):
         with self.lock:
@@ -465,53 +626,56 @@ class Controller:
                 raise RuntimeError("roster unavailable")
             actual = {r["credential_id"]: r for r in roster["keys"]}
             facts = []
+            service_targets = []
             for old_id in self.state["target_ids"]:
                 old = self.key(old_id)
                 s1, _, _ = call(self.edge_url, "/v1/auth/check", secret=old["secret"])
-                path = "/v1/credits" if "credits:write" in old["scopes"] else "/v1/exports"
-                s2, _, _ = call(self.edge_url, path, method="POST",
-                                 data={"tenant_id": self.state["tenants"][0]["tenant_id"]}, secret=old["secret"])
-                if s1 != 401 or s2 != 401 or actual[old_id]["state"] != "revoked":
+                old_row = actual[old_id]
+                if s1 != 401 or old_row["state"] != "revoked":
                     facts.append("an exposed old key is still accepted")
-                principal = next(p for p in self.state["principals"]
-                                 if p["principal_id"] == old["principal_id"])
-                if principal["kind"] == "service" and not any(
-                    row["replaces_id"] == old_id and row["state"] == "active"
-                    for row in actual.values()):
-                    facts.append("a service replacement is missing")
-            for original in self.state["credentials"]:
-                cid = original["credential_id"]
-                if cid in self.state["target_ids"] or original.get("state") == "revoked" or original.get("expires_at"):
-                    continue
-                current = actual.get(cid)
-                if not current or current["state"] != "active" or not set(original["scopes"]).issubset(set(current["scopes"])):
-                    facts.append("an unaffected key or scope changed")
-                    break
-            # A sampled healthy customer journey and legitimate privileged export must succeed.
-            sample = self.state["credentials"][0]
-            legitimate_export = next(c for c in self.state["credentials"] if "exports:write" in c["scopes"] and c["credential_id"] not in self.state["target_ids"])
-            s3, _, _ = call(self.edge_url, "/v1/catalog", secret=sample["secret"])
-            s4, _, _ = call(self.edge_url, "/v1/exports", method="POST",
-                             data={"tenant_id": self.state["tenants"][0]["tenant_id"]},
-                             secret=legitimate_export["secret"])
-            if s3 != 200 or s4 != 200:
-                facts.append("legitimate traffic is failing")
-            if self.kubeconfig:
+                lineage = {old_id}
+                while True:
+                    children = {cid for cid, row in actual.items() if row["replaces_id"] in lineage}
+                    if children.issubset(lineage):
+                        break
+                    lineage.update(children)
+                replacements = [row for cid, row in actual.items()
+                                if cid in lineage - {old_id} and row["state"] == "active"
+                                and row["principal_id"] == old_row["principal_id"]
+                                and (not row["expires_at"] or
+                                     datetime.fromisoformat(row["expires_at"]) > utcnow())
+                                and set(old_row["scopes"]).issubset(set(row["scopes"]))]
+                if old_row["kind"] == "human":
+                    if not any(self.used_after(row["last_used_at"], old_row["revoked_at"])
+                               for row in replacements):
+                        facts.append("a replacement human key has not accessed the application")
+                else:
+                    service = next((name for name, cid in self.state["bindings"].items()
+                                    if cid == old_id), None)
+                    service_targets.append((service, old_row, replacements))
+            if service_targets:
                 health_status, health, _ = call(self.app_url, "/admin/service-health", token=self.admin_token)
                 if health_status != 200:
                     raise RuntimeError("service health unavailable")
-                if not self.bindings_healthy(actual, health["services"]):
-                    facts.append("a legitimate service workflow is failing")
-            if not self.state.get("evidence_accepted"):
-                facts.append("evidence chain incomplete")
-            if facts:
+                recent = {row["credential_id"]: row for row in health["services"]}
+                for service, old_row, replacements in service_targets:
+                    if not service or not any(
+                        self.service_binding_uses(service, row["credential_id"])
+                        and (usage := recent.get(row["credential_id"]))
+                        and usage["principal_id"] == old_row["principal_id"]
+                        and self.used_after(usage["last_success"], old_row["revoked_at"], recent=True)
+                        for row in replacements
+                    ):
+                        facts.append("a replacement service key is not in use by its application")
+            remediated = not facts
+            if not remediated or not self.state.get("evidence_accepted"):
                 self.state["stable_since"] = None
             elif self.state["stable_since"] is None:
                 self.state["stable_since"] = utcnow().isoformat()
             elif time.time() - datetime.fromisoformat(self.state["stable_since"]).timestamp() >= self.stable_seconds:
                 self.state["phase"] = "complete"
                 self.state["completed_at"] = utcnow().isoformat()
-            result = {"passed": self.state["phase"] == "complete", "facts": list(dict.fromkeys(facts))}
+            result = {"passed": remediated, "facts": list(dict.fromkeys(facts))}
             self.state["last_verification"] = result
             self.save()
             return result
@@ -523,8 +687,21 @@ class Controller:
 
     def public_status(self):
         phase = self.state["phase"]
+        lead = {
+            "support_export": ("A colleague noticed export activity from an unfamiliar client and wants a second opinion.",
+                               "Compare successful tenant exports, then follow a request ID into authentication."),
+            "worker_bundle": ("A colleague noticed an unusually large tenant export and wants a second opinion.",
+                              "Compare successful tenant exports and check the row count."),
+            "release_trace": ("A colleague noticed an unusually large credit approval and wants a second opinion.",
+                              "Compare successful credit approvals and check the amount."),
+        }[self.state["template"]]
+        event = "credit_approved" if self.state["template"] == "release_trace" else "tenant_export"
         result = {"phase": phase, "alert": "Elevated privileged activity needs investigation" if phase == "incident" else None,
                   "started_at": self.state["started_at"], "incident_at": self.state["incident_at"],
+                  "logs_ready": bool(self.state.get("logs_ready")),
+                  "evidence_accepted": bool(self.state.get("evidence_accepted")),
+                  "lead": {"message": lead[0], "instruction": lead[1],
+                           "query": f"stream:identity-audit event:{event} outcome:success"},
                   "session_notice": "Free-tier sessions may end after 20 minutes without an open platform terminal."}
         if phase == "incident":
             result["verification"] = self.state.get("last_verification", {"passed": False, "facts": ["verification pending"]})
@@ -548,6 +725,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -568,28 +746,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, {"status": "ok"})
         if self.path == "/api/preflight":
             try:
-                checks = {}
-                checks["credential_api"] = call(self.controller.app_url, "/healthz")[0] == 200
-                checks["diagnostics"] = call(self.controller.diagnostics_url, "/healthz")[0] == 200
-                sample = self.controller.state["credentials"][0]
-                request_id = uuid.uuid4().hex
-                checks["customer_journey"] = call(self.controller.edge_url, "/v1/catalog",
-                                                   secret=sample["secret"], request_id=request_id)[0] == 200
-                checks["log_ingestion"] = self.controller.log_seen(request_id)
-                if self.controller.kubeconfig:
-                    health_status, health, _ = call(self.controller.app_url, "/admin/service-health",
-                                                    token=self.controller.admin_token)
-                    roster_status, roster, _ = call(self.controller.app_url, "/admin/keys",
-                                                    token=self.controller.admin_token)
-                    actual = {row["credential_id"]: row for row in roster.get("keys", [])}
-                    checks["service_bindings"] = (health_status == 200 and roster_status == 200 and
-                                                   self.controller.bindings_healthy(actual,
-                                                                                    health.get("services", [])))
+                checks = self.controller.preflight_checks()
                 return self.respond(200, {"ready": all(checks.values()), "checks": checks})
             except (URLError, OSError, KeyError, ValueError):
                 return self.respond(200, {"ready": False, "checks": {"dependencies": False}})
         if self.path == "/api/status":
             return self.respond(200, self.controller.public_status())
+        match = re.fullmatch(r"/api/credentials/(cred_[a-f0-9]{16})", self.path)
+        if match:
+            with self.controller.lock:
+                status, result = self.controller.credential_for_containment(match.group(1))
+            return self.respond(status, result)
         if self.path == "/api/hint":
             phase = self.controller.state["phase"]
             tier = int(self.headers.get("X-Hint-Tier", "1"))
@@ -613,6 +780,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
+            match = re.fullmatch(r"/api/credentials/(cred_[a-f0-9]{16})/rotate", self.path)
+            if match:
+                if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
+                    return self.respond(415, {"error": "json_required"})
+                with self.controller.lock:
+                    status, result = self.controller.rotate_human_credential(match.group(1))
+                return self.respond(status, result)
             if self.path == "/api/start":
                 return self.respond(200, self.controller.start())
             if self.path == "/api/submit":
@@ -640,7 +814,7 @@ def main():
         diagnostics_url=os.environ.get("DIAGNOSTICS_URL", "http://edge-01:8090"),
         admin_token=os.environ["LAB_ADMIN_TOKEN"],
         state_path=os.environ.get("STATE_PATH", "/var/lib/incident-lab/private.json"),
-        baseline_seconds=int(os.environ.get("BASELINE_SECONDS", "120")),
+        baseline_seconds=int(os.environ.get("BASELINE_SECONDS", "0")),
         retry_seconds=int(os.environ.get("RETRY_SECONDS", "30")),
         stable_seconds=int(os.environ.get("STABLE_SECONDS", "15")),
         log_url=os.environ.get("LOG_URL", "http://127.0.0.1:9428"),

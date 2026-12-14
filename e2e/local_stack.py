@@ -127,7 +127,12 @@ def main():
         assert get("http://127.0.0.1:58081/api/submit", method="POST",
                    payload={"credential_ids": state["target_ids"],
                             "event_ids": state["evidence"]})[1]["accepted"]
-        docker("exec", "--user", "root", PREFIX + "edge", "keys", "revoke", state["target_ids"][0])
+        credential_path = "/api/credentials/" + state["target_ids"][0]
+        credential = get("http://127.0.0.1:58081" + credential_path)[1]
+        assert credential["kind"] == "human" and credential["state"] == "active"
+        rotated = get("http://127.0.0.1:58081" + credential_path + "/rotate",
+                      method="POST", payload={})[1]
+        assert rotated["state"] == "revoked" and rotated["replacement_id"]
         deadline = time.time() + 15
         while time.time() < deadline:
             status = get("http://127.0.0.1:58081/api/status")[1]
@@ -136,7 +141,7 @@ def main():
             time.sleep(0.5)
         else:
             raise RuntimeError("containment did not pass")
-        print("Local stack passed: Room, both Nginx routes, artifact, real attack, CLI revocation, and evaluator")
+        print("Local stack passed: Room, both Nginx routes, artifact, real attack, UI rotation, and evaluator")
         success = True
     finally:
         if not success:
