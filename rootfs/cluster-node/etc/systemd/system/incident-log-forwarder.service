@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Environment=PYTHONPATH=/opt/incident-lab
-Environment=LOG_PATTERNS=/var/log/pods/incident-lab_*/*/*.log
+Environment=LOG_PATTERNS=/var/log/pods/prod_*/*/*.log:/var/log/pods/test_*/*/*.log:/var/log/pods/platform_*/*/*.log
 ExecStart=/usr/bin/python3 -m lab.log_forwarder
 Restart=always
 RestartSec=2

@@ -1,1 +1,2 @@
 host incident_lab lab_app 172.16.0.0/24 scram-sha-256
+host incident_lab_test lab_app 172.16.0.0/24 scram-sha-256

@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 ROOM = "http://ops-01:8080"
 LOGS = "http://ops-01:9428"
 SERVICES = ("checkout", "invoice", "catalog", "export")
+ENVS = ("prod", "test")
 LABEL = "incident-lab/scenario-artifact=true"
 
 
@@ -42,10 +43,11 @@ def run(*args):
 
 def bound_credentials():
     found = {}
-    for service in SERVICES:
-        encoded = run("kubectl", "-n", "incident-lab", "get", "secret", service + "-key",
-                      "-o", "jsonpath={.data.api_key}")
-        found[service] = hashlib.sha256(base64.b64decode(encoded)).hexdigest()
+    for env in ENVS:
+        for service in SERVICES:
+            encoded = run("kubectl", "-n", env, "get", "secret", service + "-key",
+                          "-o", "jsonpath={.data.api_key}")
+            found[env, service] = hashlib.sha256(base64.b64decode(encoded)).hexdigest()
     return found  # SHA-256 of each bound key; the key values are never kept or printed.
 
 
@@ -84,11 +86,12 @@ def main():
     new_roster = roster_ids()
     assert new_roster and not new_roster & old_roster, "credentials from the previous scenario remain"
     new_bindings = bound_credentials()
-    assert all(new_bindings[name] != old_bindings[name] for name in SERVICES), \
+    assert all(new_bindings[name] != old_bindings[name] for name in new_bindings), \
         "a service binding still holds the previous scenario's key"
     hashes = set(re.findall(r"\b[0-9a-f]{64}\b", run("keys", "list")))
     assert set(new_bindings.values()) <= hashes, "a service binding's key hash is not in the roster"
-    jobs = json.loads(run("kubectl", "-n", "incident-lab", "get", "jobs", "-l", LABEL, "-o", "json"))["items"]
+    jobs = [job for env in ENVS for job in
+            json.loads(run("kubectl", "-n", env, "get", "jobs", "-l", LABEL, "-o", "json"))["items"]]
     assert len(jobs) <= 1, "release-trace Jobs from the previous scenario remain"
     assert room("/api/preflight")["ready"], "services are not healthy in the new scenario"
     print(json.dumps({"result": "passed", "scenario_number": status["scenario_number"],

@@ -41,6 +41,8 @@ class Handler(BaseHTTPRequestHandler):
         if length > 16384:
             return self.respond(413, {"error": "too_large"}, request_id)
         data = json.loads(self.rfile.read(length))
+        if data.get("env", "prod") not in ("prod", "test"):
+            return self.respond(400, {"error": "unknown_env"}, request_id)
         self.directory.mkdir(parents=True, exist_ok=True)
         path = self.directory / (name + ".json")
         with path.open("x", encoding="utf-8") as handle:
@@ -73,9 +75,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(404, {"error": "not_found"}, request_id)
         data = json.loads(path.read_text())
         event_id = str(uuid.uuid4())
-        # The access record names the artifact, never the keys inside it.
+        # The access record names the artifact and its environment, never the keys inside it.
         print(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(),
                           "stream": "edge-diagnostics", "service": "edge-01",
+                          "env": data.get("env", "prod"),
                           "event": "artifact_accessed", "outcome": "success",
                           "event_id": event_id, "request_id": request_id,
                           "artifact_id": name}), flush=True)

@@ -1,4 +1,15 @@
+# Two environments and the shared key service that serves both.
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: incident-lab
+  name: prod
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: test
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: platform

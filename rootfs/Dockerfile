@@ -71,8 +71,10 @@ RUN set -eu; \
     install -d -o postgres -g postgres /run/postgresql; \
     pg_ctlcluster 18 main start; \
     runuser -u postgres -- psql -v ON_ERROR_STOP=1 -f /tmp/incident-lab/roles.sql; \
-    runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d incident_lab -f /tmp/incident-lab/schema.sql; \
-    runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d incident_lab -c 'GRANT ALL ON ALL TABLES IN SCHEMA public TO lab_app'; \
+    for db in incident_lab incident_lab_test; do \
+        runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d "$db" -f /tmp/incident-lab/schema.sql; \
+        runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d "$db" -c 'GRANT ALL ON ALL TABLES IN SCHEMA public TO lab_app'; \
+    done; \
     pg_ctlcluster 18 main stop; \
     rm -rf /tmp/incident-lab; \
     systemctl enable postgresql

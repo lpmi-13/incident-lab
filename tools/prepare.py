@@ -35,11 +35,15 @@ def main():
         credentials["admin_token"] = secrets.token_urlsafe(32)
         write("credentials.json", json.dumps(credentials, indent=2))
     c = credentials
+    # The key service and the production business API use incident_lab; the test business API
+    # has its own database, as a test environment would.
     write("roles.sql", "CREATE ROLE lab_app LOGIN PASSWORD '" + c["db_password"] + "';\n"
-          "CREATE DATABASE incident_lab OWNER lab_app;\n")
+          "CREATE DATABASE incident_lab OWNER lab_app;\n"
+          "CREATE DATABASE incident_lab_test OWNER lab_app;\n")
     write("edge.env", "LAB_ADMIN_TOKEN=" + c["admin_token"] + "\n")
     write("ops.env", "LAB_ADMIN_TOKEN=" + c["admin_token"] + "\n"
           "APP_URL=http://app-01:30080\nAUTH_URL=http://app-01:30081\nEDGE_URL=http://edge-01\n"
+          "TEST_APP_URL=http://app-01:30082\nTEST_EDGE_URL=http://edge-01:8080\n"
           "DIAGNOSTICS_URL=http://edge-01:8090\n")
     write("admin-token", c["admin_token"] + "\n")
     server = {"token": c["k3s_join"], "node-name": "app-01", "node-ip": "172.16.0.11",
@@ -55,22 +59,30 @@ def main():
                                                   "insecure-skip-tls-verify": True}}],
                   "users": [{"name": "lab-admin", "user": {"token": c["k3s_admin"]}}],
                   "contexts": [{"name": "lab", "context": {"cluster": "lab", "user": "lab-admin",
-                                                      "namespace": "incident-lab"}}],
+                                                      "namespace": "prod"}}],
                   "current-context": "lab"}
     write("kubeconfig.json", json.dumps(kubeconfig, indent=2))
-    secret = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "api-config",
-                "namespace": "incident-lab"}, "type": "Opaque", "stringData": {
-                    "DATABASE_URL": "postgresql://lab_app:" + c["db_password"] + "@postgres:5432/incident_lab",
-                    "LAB_ADMIN_TOKEN": c["admin_token"]}}
-    write("api-secret.json", json.dumps(secret, indent=2))
+    databases = {"platform": "incident_lab", "prod": "incident_lab", "test": "incident_lab_test"}
+    api_secrets = [{"apiVersion": "v1", "kind": "Secret",
+                    "metadata": {"name": "api-config", "namespace": namespace}, "type": "Opaque",
+                    "stringData": {"DATABASE_URL": "postgresql://lab_app:" + c["db_password"] +
+                                   "@postgres:5432/" + database,
+                                   "LAB_ADMIN_TOKEN": c["admin_token"]}}
+                   for namespace, database in databases.items()]
+    write("api-secret.json", json.dumps({"apiVersion": "v1", "kind": "List", "items": api_secrets}, indent=2))
+    bindings_dir = OUT / "bindings"
+    if bindings_dir.is_dir():
+        for stale in bindings_dir.glob("*.json"):
+            stale.unlink()  # Single-environment bindings from an older build.
     clients = []
-    for service in ("checkout", "invoice", "catalog", "export"):
+    for env, service in [(env, service) for env in ("prod", "test")
+                         for service in ("checkout", "invoice", "catalog", "export")]:
         binding = {"apiVersion": "v1", "kind": "Secret",
-                   "metadata": {"name": service + "-key", "namespace": "incident-lab"},
+                   "metadata": {"name": service + "-key", "namespace": env},
                    "type": "Opaque", "stringData": {"api_key": "unbound", "tenant_id": "unbound"}}
-        write("bindings/" + service + ".json", json.dumps(binding, indent=2))
+        write("bindings/" + env + "-" + service + ".json", json.dumps(binding, indent=2))
         clients.append({"apiVersion": "apps/v1", "kind": "Deployment",
-                        "metadata": {"name": service, "namespace": "incident-lab"},
+                        "metadata": {"name": service, "namespace": env},
                         "spec": {"replicas": 1, "selector": {"matchLabels": {"app": service}},
                                  "template": {"metadata": {"labels": {"app": service}},
                                               "spec": {"securityContext": {"runAsNonRoot": True,

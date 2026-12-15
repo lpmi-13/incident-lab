@@ -39,3 +39,26 @@ def test_gateway_forwards_identity_but_never_the_key():
     assert "credential" not in site.lower() and "key_id" not in site.lower()
     log = (EDGE / "conf.d/incident-log.conf").read_text()
     assert '"key_hint":"$lab_key_hint"' in log and "$http_authorization\"" not in log.split("log_format")[1]
+
+
+def port_map(name):
+    config = (EDGE / "conf.d/incident-log.conf").read_text()
+    block = re.search(r"map \$server_port \$" + name + r" \{(.*?)\n\}", config, re.S).group(1)
+    return dict(re.findall(r"(\S+) (\S+);", block))
+
+
+def test_each_listener_is_one_environment_end_to_end():
+    # Port 80 is production and port 8080 is test, for the key check, the upstream and the log.
+    assert port_map("lab_env") == {"8080": "test", "default": "prod"}
+    assert port_map("lab_business") == {"8080": "business_test", "default": "business_prod"}
+    config = (EDGE / "conf.d/incident-log.conf").read_text()
+    assert re.search(r"upstream business_prod \{\s*server app-01:30080;", config)
+    assert re.search(r"upstream business_test \{\s*server app-01:30082;", config)
+    assert '"env":"$lab_env"' in config
+    site = (EDGE / "sites-available/incident-lab").read_text()
+    assert "listen 80;" in site and "listen 8080;" in site
+    assert "proxy_set_header X-Gateway-Env $lab_env;" in site
+    assert "proxy_set_header X-Env $lab_env;" in site
+    assert "proxy_pass http://$lab_business;" in site
+    diagnostics = re.search(r"location /diagnostics/ \{(.*?)\n    \}", site, re.S).group(1)
+    assert "if ($lab_env = test)" in diagnostics and "return 404" in diagnostics

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Run one Support export through local built images and both Nginx gateways.
+"""Run one scenario through local built images, the Nginx gateway's two listeners and the Room.
+
+Pass --env test to put the first incident in the test environment (port 8080 listener).
 
 This uses host networking for the five application processes; it does not emulate k3s or VM
 resource limits. It starts only disposable Docker containers and stops them in a finally block.
 """
 
+import argparse
 import json
 import subprocess
 import time
@@ -45,10 +48,14 @@ def get(url, method="GET", payload=None):
         return response.status, json.loads(response.read() or b"{}")
 
 
-def edge_status(path, secret=None):
+EDGE = {"prod": "http://127.0.0.1:58080", "test": "http://127.0.0.1:58088"}
+PREFIX_BY_ENV = {"prod": "nw_live_", "test": "nw_test_"}
+
+
+def edge_status(path, secret=None, env="prod"):
     headers = {"Authorization": "Bearer " + secret} if secret else {}
     try:
-        with urlopen(Request("http://127.0.0.1:58080" + path, headers=headers), timeout=5) as response:
+        with urlopen(Request(EDGE[env] + path, headers=headers), timeout=5) as response:
             return response.status
     except HTTPError as exc:
         return exc.code
@@ -71,11 +78,16 @@ def check_gateway_log(state):
     lines = [json.loads(line) for line in
              docker("exec", PREFIX + "edge", "cat", "/var/log/nginx/access.log").splitlines()]
     target = next(c for c in state["credentials"] if c["credential_id"] == state["target_ids"][0])
-    hint = "nw_live_..." + target["secret"][-4:]
+    hint = PREFIX_BY_ENV[state["env"]] + "..." + target["secret"][-4:]
     attack = [line for line in lines if line["source_label"] == state["source_label"]]
     assert attack and all(line["key_hint"] == hint for line in attack), attack[:2]
+    # The attacker used the incident's own environment listener.
+    assert {line["env"] for line in attack} == {state["env"]}
     assert any(line["key_hint"] == hint and line["auth_result"] == "REVOKED" for line in lines)
-    assert {line["env"] for line in lines} == {"prod"}
+    # Both environments carry traffic, and each line's key prefix matches its listener.
+    assert {line["env"] for line in lines} == {"prod", "test"}
+    assert all(line["key_hint"].startswith(PREFIX_BY_ENV[line["env"]])
+               for line in lines if line["auth_result"] in ("VALID", "REVOKED"))
     secrets = [c["secret"] for c in state["credentials"]]
     raw = json.dumps(lines)
     assert not any(secret in raw for secret in secrets)
@@ -87,7 +99,12 @@ def check_gateway_log(state):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--env", choices=("prod", "test"), default="prod",
+                        help="environment of the first incident")
+    target_env = parser.parse_args().env
     dsn = "postgresql://postgres:labtest@127.0.0.1:55433/labtest"
+    test_dsn = "postgresql://postgres:labtest@127.0.0.1:55433/labtest_test"
     success = False
     try:
         docker("network", "create", NETWORK)
@@ -99,13 +116,19 @@ def main():
             try:
                 with psycopg.connect(dsn, autocommit=True) as conn:
                     conn.execute((ROOT / "schema.sql").read_text())
+                    conn.execute("CREATE DATABASE labtest_test")
+                with psycopg.connect(test_dsn, autocommit=True) as conn:
+                    conn.execute((ROOT / "schema.sql").read_text())
                 break
             except psycopg.OperationalError:
                 time.sleep(0.3)
         else:
             raise RuntimeError("PostgreSQL did not become ready")
-        # One container plays app-01's two NodePorts: the business API and the key service.
-        app_command = "PORT=30081 python -m lab.auth & PORT=30080 exec python -m lab.business"
+        # One container plays app-01's three NodePorts: the key service and each environment's
+        # business API, the test one with its own database.
+        app_command = ("PORT=30081 python -m lab.auth & "
+                       "PORT=30082 DATABASE_URL=postgresql://postgres:labtest@data-01:5432/labtest_test "
+                       "python -m lab.business & PORT=30080 exec python -m lab.business")
         start("app", "--network", NETWORK, "--network-alias", "app-01",
               "-p", "127.0.0.1:53080:30080", "-p", "127.0.0.1:53081:30081",
               "-e", "DATABASE_URL=postgresql://postgres:labtest@data-01:5432/labtest",
@@ -116,12 +139,13 @@ def main():
         edge_command = ("export PYTHONPATH=/opt/incident-lab; "
                         "python3 -m lab.diagnostics & exec nginx -g 'daemon off;'")
         start("edge", "--network", NETWORK, "--network-alias", "edge-01",
-              "-p", "127.0.0.1:58080:80", "--user", "root",
+              "-p", "127.0.0.1:58080:80", "-p", "127.0.0.1:58088:8080", "--user", "root",
               "-e", "LAB_ADMIN_TOKEN=" + CREDS["admin_token"],
               "-e", "ARTIFACT_DIR=/tmp/cil-diagnostics",
               "--entrypoint", "/bin/bash",
               "ghcr.io/lpmi-13/incident-lab-edge-rootfs:dev", "-lc", edge_command)
         wait_for("http://127.0.0.1:58080/healthz")
+        wait_for("http://127.0.0.1:58088/healthz")
         ops_command = ("export PYTHONPATH=/opt/incident-lab; "
                        "victoria-logs-prod -storageDataPath=/tmp/cil-vl >/tmp/cil-vl.log 2>&1 & "
                        "python3 -m lab.controller >/tmp/cil-controller.log 2>&1 & "
@@ -130,6 +154,8 @@ def main():
               "-p", "127.0.0.1:58081:8080", "--user", "root",
               "-e", "APP_URL=http://app-01:30080", "-e", "AUTH_URL=http://app-01:30081",
               "-e", "EDGE_URL=http://edge-01",
+              "-e", "TEST_APP_URL=http://app-01:30082", "-e", "TEST_EDGE_URL=http://edge-01:8080",
+              "-e", "TARGET_ENV=" + target_env,
               "-e", "DIAGNOSTICS_URL=http://edge-01:8090",
               "-e", "LAB_ADMIN_TOKEN=" + CREDS["admin_token"], "-e", "KUBECONFIG=",
               "-e", "LOG_URL=", "-e", "LOG_STORAGE_PATH=", "-e", "MANIFEST_DIR=",
@@ -156,17 +182,25 @@ def main():
         else:
             raise RuntimeError("incident did not start")
         state = json.loads(docker("exec", PREFIX + "ops", "cat", "/tmp/cil-private.json"))
+        assert state["env"] == target_env
         assert state["evidence"]["action"] and state["evidence"]["leak"]
+        # The diagnostics endpoint exists on the production listener only.
+        assert edge_status("/diagnostics/" + state["artifact_id"], env="test") == 404
         assert get("http://127.0.0.1:58081/api/submit", method="POST",
                    payload={"credential_ids": state["target_ids"],
                             "event_ids": state["evidence"]})[1]["accepted"]
         credential_path = "/api/credentials/" + state["target_ids"][0]
         credential = get("http://127.0.0.1:58081" + credential_path)[1]
         assert credential["kind"] == "human" and credential["state"] == "active"
+        assert credential["env"] == target_env
         rotated = get("http://127.0.0.1:58081" + credential_path + "/rotate",
                       method="POST", payload={})[1]
         assert rotated["state"] == "revoked" and rotated["replacement_id"]
-        assert rotated["replacement_secret"].startswith("nw_live_")
+        assert rotated["replacement_secret"].startswith(PREFIX_BY_ENV[target_env])
+        assert edge_status("/v1/whoami", rotated["replacement_secret"], target_env) == 200
+        # The other environment's gateway rejects the replacement.
+        other = "prod" if target_env == "test" else "test"
+        assert edge_status("/v1/whoami", rotated["replacement_secret"], other) == 401
         deadline = time.time() + 15
         while time.time() < deadline:
             status = get("http://127.0.0.1:58081/api/status")[1]
@@ -178,10 +212,12 @@ def main():
         check_gateway_log(state)
 
         # Infinite play: a new scenario replaces the identity world and artifacts in place.
-        bystander = next(c for c in state["credentials"]
-                         if c["credential_id"] not in state["target_ids"]
-                         and c.get("state", "active") == "active" and not c.get("expires_at"))
-        assert edge_status("/v1/whoami", bystander["secret"]) == 200
+        bystanders = {env: next(c for c in state["credentials"] if c["env"] == env
+                                and c["credential_id"] not in state["target_ids"]
+                                and c.get("state", "active") == "active" and not c.get("expires_at"))
+                      for env in ("prod", "test")}
+        for env, bystander in bystanders.items():
+            assert edge_status("/v1/whoami", bystander["secret"], env) == 200
         assert edge_status("/diagnostics/" + state["artifact_id"]) == 200
         status, queued = get("http://127.0.0.1:58081/api/scenarios", method="POST", payload={})
         assert status == 202 and queued["phase"] == "provisioning" and queued["scenario_number"] == 2
@@ -195,12 +231,14 @@ def main():
             raise RuntimeError("the new scenario did not reach its incident")
         fresh = json.loads(docker("exec", PREFIX + "ops", "cat", "/tmp/cil-private.json"))
         assert fresh["seed"] != state["seed"] and fresh["scenario_number"] == 2
-        assert edge_status("/v1/whoami", bystander["secret"]) == 401
+        for env, bystander in bystanders.items():
+            assert edge_status("/v1/whoami", bystander["secret"], env) == 401
         assert edge_status("/diagnostics/" + state["artifact_id"]) == 404
         assert edge_status("/diagnostics/" + fresh["artifact_id"]) == 200
         assert get("http://127.0.0.1:58081/api/preflight")[1]["ready"]
-        print("Local stack passed: Room, the auth_request gateway and its redacted log, artifact, "
-              "real attack, UI rotation, evaluator, and a new " + fresh["template"] + " scenario in place")
+        print("Local stack passed: Room, both gateway listeners and their redacted log, artifact, "
+              "real attack in " + target_env + ", UI rotation, evaluator, and a new " +
+              fresh["env"] + " " + fresh["template"] + " scenario in place")
         success = True
     finally:
         if not success:

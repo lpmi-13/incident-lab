@@ -7,7 +7,7 @@ This file is the local handoff record. Update it immediately after each discrete
 - The implementation is in this repository. The owner-only iximiuz playground is `incident-lab-2a99a5d5` at `https://labs.iximiuz.com/playgrounds/incident-lab-2a99a5d5`. Its manifest uses five neutral-name digest-pinned GHCR rootfs packages and the default Support export scenario. The superseded playground and all five superseded packages have been removed.
 - Authored live runs completed Support export one-key, Worker bundle one-key and two-key, and Release trace two-key. Live rotation, interruption, deleted-key repair, two-key failure after one containment, recovery from paused ingestion, and baseline maintenance were observed. The latest full PostgreSQL-backed suite passed on 2026-12-14 (`53 passed`, after redesign phase 1).
 - The user clarified on 2026-12-05 that the remaining acceptance check is an automated start-to-remediation run, not an independent blind learner study. A fresh run of the current published playground passed that check with indexed-log discovery and exact-key remediation. The separate 35–45-minute open-browser-terminal behavior has not been measured. Room containment, tab changes and the in-place new-scenario control were published by the user as v4 on 2026-12-14; the new-scenario probe passed live on that version (see the live validation history). The user then published v5 on 2026-12-14 with the SIGTERM handlers, and `playground/manifest.yaml` pins v5. A live run of v5 passed the new-scenario probe, prompt pod shutdown and a headless-browser check of the new-scenario button (see the live validation history). On 2026-12-14 the user published redesign phase 1 as v6, which could not start a run: the controller waited for scope-grant events that the key service never ships to the index. The user published the fix as v7 on 2026-12-15. Only the ops image changed, and the local manifest and remote playground pin the same `rootfs:v7` digests. **v7 passed its live check on 2026-12-15** (see the live validation history): boot, gateway, index, bindings, the hash path, all three templates (including the first service-key rotation against a real Secret), three in-place resets, and memory. Generated secrets and evidence submissions are under ignored `.build/`.
-- The next major work is the redesign agreed with the user on 2026-12-14 (see **Redesign plan** below). Phase 1 (key service, gateway, actor attribution) is built and passes local and live checks as v7. The learner path stays an interim mix until phases 3–5 land: the Room text describes hashing, while the evidence form and the `keys` CLI remain. Publish further intermediate states only when the user asks.
+- The next major work is the redesign agreed with the user on 2026-12-14 (see **Redesign plan** below). Phase 1 (key service, gateway, actor attribution) is built and passes local and live checks as v7. Phase 2 (test environment) is built and passes local checks; it is not committed or published yet (queue item 1). The learner path stays an interim mix until phases 3–5 land: the Room text describes hashing, while the evidence form and the `keys` CLI remain. Publish further intermediate states only when the user asks.
 
 ## Completed
 
@@ -111,6 +111,47 @@ This file is the local handoff record. Update it immediately after each discrete
 - `tests/test_controller.py`: the readiness test now asserts the grant ID is never queried and that readiness is false without grant events.
 - `tools/live_new_scenario_probe.py`: it compares bindings by the SHA-256 of each Secret's `api_key` (never printed) instead of the removed `credential_id`, and checks that every new binding's hash is in `keys list`.
 - **Check:** `make check` passed; the disposable PostgreSQL-backed suite passed (`53 passed`); the test database container was stopped and removed. Published by the user as v7 and checked live on 2026-12-15 (see the live validation history).
+
+### 2026-12-15 — Redesign phase 2: test environment (local)
+
+- **Layout.** Namespaces `prod` and `test` replace `incident-lab`, plus `platform` for the one key service both share (`auth-api`, NodePort 30081).
+  - Each environment has its own `platform-api` (prod: 2 replicas, NodePort 30080; test: 1 replica, NodePort 30082), the same four clients, an `api-config` Secret, a `postgres` Service and an `api-gateway` Service.
+  - The test business API uses its own database, `incident_lab_test`; `roles.sql`, the data image and `pg_hba` create and admit it. The key service and production stay on `incident_lab`.
+  - `k8s/20-platform.yaml` holds all three namespaces' objects. API probes now have `timeoutSeconds: 3`, the v7 `BrokenPipeError` follow-up.
+  - The kubeconfig's default namespace is `prod`. `tools/prepare.py` writes per-namespace Secrets, eight bindings (`bindings/ENV-SERVICE.json`) and both environments' client Deployments.
+- **Gateway.** One nginx server listens on 80 (prod) and 8080 (test). `map $server_port` sets `$lab_env` and `$lab_business` (upstreams `business_prod` → app-01:30080 and `business_test` → app-01:30082).
+  - `X-Gateway-Env`, `X-Env` and the access log's `env` come from the listener, so the key service rejects a key from the other environment with `WRONG_ENVIRONMENT`.
+  - `/diagnostics/` returns 404 on the test listener.
+- **Logs.** Every forwarded event carries `env`, and `env` is now a VictoriaLogs stream field (`_stream_fields=stream,host,env`).
+  - Pod events take their namespace's environment, whatever the line says; the key service's pods log `shared`.
+  - Gateway lines carry the listener's environment. Diagnostics `artifact_accessed` events carry the artifact's environment, which the controller now sends with the artifact (the service rejects unknown values).
+  - Cluster nodes forward `prod_*`, `test_*` and `platform_*` pod logs.
+- **Scenario world** (`make_scenario(..., env)`):
+  - Every owner holds the same named keys in both environments (21 usable keys each), so the target's same-owner, same-name twin in the other environment is a decoy that only the environment separates.
+  - Production key labels are unchanged; test keys use `test:` labels and the `nw_test_` prefix.
+  - The incident's targets, comparison events, attack, expired and revoked samples, the engineer's maintenance roll and the release-trace Job all sit in the target environment. Bindings are `state["bindings"][env][service]`.
+  - `choose_env(seed)` picks test with probability 1/3, independently of `choose_variant`, so the template draw for existing seeds is unchanged. The first scenario is prod unless `TARGET_ENV=test`. The debrief and the Room credential panel name the environment; the ticket and lead do not.
+- **Controller traffic** uses the key's own gateway listener (`edge_for`).
+  - Preflight checks both business APIs, a customer journey in each environment, and log ingestion for both.
+  - Background traffic runs in both environments, with occasional test keys sent to production (`WRONG_ENVIRONMENT` noise).
+  - Resets clear labelled Jobs and Secrets in both namespaces, bootstrap both business APIs, bind eight Secrets, and restart `auth-api` plus each environment's API and clients.
+  - The evaluator checks a service binding in its own namespace.
+- **Interim `keys` CLI:** `list` gains an `env` column (fourth field). `rotate` patches and restarts in the key's namespace and verifies through that environment's gateway (`KEYS_TEST_EDGE_URL`, default `http://edge-01:8080`).
+- **Probes:** `tools/live_new_scenario_probe.py` and `tools/live_interim_probe.py` read bindings and Jobs in both namespaces. `tools/live_rotate_probe.py`, `live_release_probe.py`, `live_interruption_probe.py` and `live_e2e.py` remain v5-only.
+- **Check:**
+  - `make check` passed.
+  - The disposable PostgreSQL-backed suite passed (`84 passed`; it was 53). The test stack now runs a second business API on a `testenv` schema behind a second stand-in gateway.
+    - The incident integration test runs every template in both environments. It checks that the other environment's gateway rejects the target and that the action lands in that environment's data.
+    - The new-scenario test lands in each environment and checks both environments' old keys and the test business data are replaced.
+    - New `tests/test_environments.py` covers the mirrored world and its decoy twins, the 1/3 draw, release Jobs per namespace, forwarder `env`, and diagnostics `env`. `tests/test_gateway_config.py` pins the per-listener routing.
+  - The test database container was stopped and removed.
+  - `make images` rebuilt all six images. In the edge image, `nginx -t` passed (with `app-01` mapped, as in the VMs). The data image has both databases and both `pg_hba` lines.
+  - `e2e/local_stack.py` passed with `--env test` and `--env prod` through the real nginx image:
+    - The attacker's lines carried the incident's `env`, and both environments logged traffic.
+    - Every valid key hint's prefix matched its listener, and test diagnostics returned 404.
+    - The Room replacement worked only at its own listener.
+    - Each run's new scenario landed in the other environment (Worker bundle in prod, Release trace in test).
+- **Not checked:** k3s. That covers the three namespaces, the test NodePort, the 8080 route from test pods to edge-01, the second database on data-01, `env` as a stream field, reset time with eleven Deployments, and free-tier memory. These need a publish.
 
 ## Live validation history
 
@@ -445,7 +486,7 @@ Goal: keep the loop of investigating a user report, isolating an anomaly and rem
 Each phase needs its own passing check before it counts as done. Phases 1–5 do not depend on the scenario choice.
 
 1. **Gateway and auth (production only):** the auth service, SHA-256 storage, the nginx gateway with redacted-key logging, and actor attribution. Check: unit and PostgreSQL tests, then the local stack. **Done 2026-12-14** (see Completed). Its k3s wiring passed live as v7 on 2026-12-15.
-2. **Test environment:** the test namespace, the `env` field and stream field, the test gateway, seeded target environment and decoys. Measure free-tier memory on a live run.
+2. **Test environment:** the test namespace, the `env` field and stream field, the test gateway, seeded target environment and decoys. Measure free-tier memory on a live run. **Built and checked locally 2026-12-15** (see Completed); the live check and memory measurement need a publish.
 3. **Key console:** roll-with-grace, revoke, hash search and audit. Remove the `keys` CLI.
 4. **Evaluator:** the resolved and failed rules plus outage timing. Remove the evidence form and gate.
 5. **Room:** rebuild it on the floci kit.
@@ -453,8 +494,14 @@ Each phase needs its own passing check before it counts as done. Phases 1–5 do
 
 ## Queue
 
-1. **Redesign phases 2–6** (see Redesign plan). Settle the open questions with the user before phase 6. Phase 2's memory budget: after v7's resets, app-01 had 1157 MiB available, app-02 987, edge-01 708 and data-01 741. Test-namespace pods at 1 replica would add roughly 26 Mi (auth) + 25 Mi (business) + 11 Mi per client.
-2. **Optional:** a blind usability study and 35–45-minute open-browser-terminal observation. These are separate from the automated acceptance check.
+1. **Live check of phase 2.** With the user's approval, publish with `bash playground/publish.sh` (v8), then on a fresh run, from edge-01 as root:
+   - **Boot:** `labctl playground start` returns, and the first scenario (prod Support export) is ready with `logs_ready`.
+   - **Pods:** `kubectl get pods -A -o wide` shows `auth-api` ×2 in `platform`, `platform-api` ×2 plus four clients in `prod`, and `platform-api` ×1 plus four clients in `test`, all with 0 restarts. Test clients log `"outcome": "success"`.
+   - **Gateway and index:** `access.log` has both `"env":"prod"` and `"env":"test"` lines, with `nw_test_` hints only on test lines among `VALID` results, and some `WRONG_ENVIRONMENT`. In VictoriaLogs, `env:test` filters work, `stream:platform-audit env:test` events exist, and the key service's events have `env:shared`.
+   - **Probes:** run `tools/live_interim_probe.py --static`, then `tools/live_new_scenario_probe.py` until at least one scenario lands in test (check the environment in the debrief after completion), running the interim probe on each. Record the reset time, which now covers eleven Deployments.
+   - **Memory:** `free -m` on edge-01, app-01, app-02 and data-01, and `kubectl top pods -A`. Compare with v7: edge-01 264/973, app-01 822/1979, app-02 488/1475, data-01 231/973 MiB.
+2. **Redesign phases 3–6** (see Redesign plan). Settle the open questions with the user before phase 6. Phase 2's memory budget: after v7's resets, app-01 had 1157 MiB available, app-02 987, edge-01 708 and data-01 741. Phase 2's test namespace adds one business API (about 25 Mi) and four clients (about 11 Mi each); the key service is shared.
+3. **Optional:** a blind usability study and 35–45-minute open-browser-terminal observation. These are separate from the automated acceptance check.
 
 ## Handoff rules
 
@@ -469,8 +516,8 @@ Each phase needs its own passing check before it counts as done. Phases 1–5 do
 
 ## Next actions
 
-1. Start redesign phase 2 (test environment); its memory budget is in queue item 1. Ask the user before each publish: `playground/publish.sh` pushes public images and updates the playground.
-2. Small follow-ups from the v7 check: give `auth-api` (and `platform-api`) probes a `timeoutSeconds` of 3, and show expiry as a state in the key console (phase 3) so the expired decoy cannot pass for active.
+1. Ask the user to publish phase 2 (v8), then run queue item 1. Ask before each publish: `playground/publish.sh` pushes public images and updates the playground.
+2. Then redesign phase 3 (key console). Show expiry as a state so the expired decoy cannot pass for active, and make the environment switcher the console's main filter, since every owner now has same-named keys in both environments.
 3. Before phase 6, settle the open scenario questions with the user.
 4. To drive a live Room from a local browser, forward it through edge-01: `labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`.
 5. `tools/live_e2e.py` matches v5 only: it expects `identity-audit` authentication events and `credential_id` fields, which v6 removed. For v6+ use `tools/live_interim_probe.py` until phase 6 rewrites both.

@@ -51,17 +51,27 @@ def test_unusable_human_replacement_keeps_old_key_active(monkeypatch, capsys):
     assert "old key remains active" in capsys.readouterr().err
 
 
-def test_service_rotation_patches_only_the_api_key(monkeypatch):
+@pytest.mark.parametrize("env", ["prod", "test"])
+def test_service_rotation_patches_only_the_api_key(monkeypatch, env):
     old = {"credential_id": "cred_old", "principal_id": "svc_export_abcdef", "kind": "service",
-           "state": "active"}
+           "state": "active", "env": env}
     replacement = {"credential_id": "cred_new", "key": "nw_live_SyntheticNewKeyValue0000000000aZ"}
     commands = []
     monkeypatch.setattr(keys.subprocess, "run", lambda command, **_: commands.append(command))
     monkeypatch.setattr(keys, "whoami", lambda key: "svc_export_abcdef" if key == replacement["key"] else None)
     keys.rotate_service(old, replacement)
     patch = commands[0][commands[0].index("-p") + 1]
-    assert commands[0][:6] == ["kubectl", "-n", "incident-lab", "patch", "secret", "export-key"]
+    # The binding is patched and restarted in the key's own environment namespace.
+    assert commands[0][:6] == ["kubectl", "-n", env, "patch", "secret", "export-key"]
+    assert all(command[:3] == ["kubectl", "-n", env] for command in commands)
     assert patch == '{"data": {"api_key": "' + base64.b64encode(replacement["key"].encode()).decode() + '"}}'
     monkeypatch.setattr(keys, "whoami", lambda key: "someone_else")
     with pytest.raises(RuntimeError):
         keys.rotate_service(old, replacement)
+
+
+def test_each_key_is_checked_at_its_own_environment_gateway(monkeypatch):
+    monkeypatch.delenv("KEYS_EDGE_URL", raising=False)
+    monkeypatch.delenv("KEYS_TEST_EDGE_URL", raising=False)
+    assert keys.gateway_for("nw_live_" + "a" * 32) == "http://edge-01"
+    assert keys.gateway_for("nw_test_" + "a" * 32) == "http://edge-01:8080"

@@ -38,10 +38,16 @@ def show(data):
     print(json.dumps(data, indent=2, default=str))
 
 
+def gateway_for(key):
+    """The gateway listener for a key's environment: production on 80, test on 8080."""
+    if key.startswith("nw_test_"):
+        return os.environ.get("KEYS_TEST_EDGE_URL", "http://edge-01:8080")
+    return os.environ.get("KEYS_EDGE_URL", "http://edge-01")
+
+
 def whoami(key):
     """Return the principal the gateway accepts this key as."""
-    check = Request(os.environ.get("KEYS_EDGE_URL", "http://edge-01") + "/v1/whoami",
-                    headers={"Authorization": "Bearer " + key})
+    check = Request(gateway_for(key) + "/v1/whoami", headers={"Authorization": "Bearer " + key})
     with urlopen(check, timeout=8) as response:
         return json.loads(response.read()).get("principal_id")
 
@@ -51,7 +57,8 @@ def rotate_service(old, replacement):
     if not match:
         raise RuntimeError("service binding name is unknown; old key remains active")
     service = match.group(1)
-    namespace = os.environ.get("KEYS_NAMESPACE", "incident-lab")
+    # Each environment is a namespace with its own client Deployments and bindings.
+    namespace = old.get("env", "prod")
     patch = {"data": {"api_key": base64.b64encode(replacement["key"].encode()).decode()}}
     subprocess.run(["kubectl", "-n", namespace, "patch", "secret", service + "-key",
                     "--type=merge", "-p", json.dumps(patch)], check=True, capture_output=True, timeout=20)
@@ -79,7 +86,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "list":
         for row in api("GET", "/v1/keys")["keys"]:
-            print(f"{row['credential_id']:24} {row['state']:8} {row['kind']:7} "
+            print(f"{row['credential_id']:24} {row['state']:8} {row['kind']:7} {row['env']:4} "
                   f"{row['display_name']:22} {row['name']:16} {row['key_hash']} {','.join(row['scopes'])}")
     elif args.command == "show":
         show(api("GET", "/v1/keys/" + args.credential_id))

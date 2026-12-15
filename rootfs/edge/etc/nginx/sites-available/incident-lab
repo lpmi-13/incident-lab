@@ -1,18 +1,25 @@
-# Production API gateway: every /v1/ call is verified by the key service before it reaches the
-# business API, which receives the principal, tenant and scopes but never the key or its ID.
+# API gateway for both environments: port 80 is production and port 8080 is test (see
+# $lab_env in conf.d/incident-log.conf). Every /v1/ call is verified by the shared key service,
+# which rejects a key from the other environment, before it reaches that environment's business
+# API. The business API receives the principal, tenant and scopes but never the key or its ID.
 server {
     listen 80;
+    listen 8080;
     access_log /var/log/nginx/access.log incident;
     client_max_body_size 64k;
     set $lab_auth_result "-";
 
     location /diagnostics/ {
+        # The public diagnostics endpoint exists on the production listener only.
+        if ($lab_env = test) {
+            return 404 '{"error":"not_found"}';
+        }
         proxy_pass http://127.0.0.1:8090;
         proxy_set_header X-Request-ID $lab_request_id;
     }
 
     location = /healthz {
-        proxy_pass http://app-01:30080/healthz;
+        proxy_pass http://$lab_business/healthz;
     }
 
     location = /_verify {
@@ -22,7 +29,7 @@ server {
         proxy_pass_request_body off;
         proxy_set_header Content-Length "";
         proxy_set_header Authorization $http_authorization;
-        proxy_set_header X-Gateway-Env prod;
+        proxy_set_header X-Gateway-Env $lab_env;
         proxy_set_header X-Request-ID $lab_request_id;
         proxy_connect_timeout 3s;
         proxy_read_timeout 5s;
@@ -39,13 +46,13 @@ server {
         error_page 401 = @invalid_key;
         error_page 500 = @auth_unavailable;
         error_page 502 504 = @upstream_unavailable;
-        proxy_pass http://app-01:30080;
+        proxy_pass http://$lab_business;
         proxy_set_header Authorization "";
         proxy_set_header X-Request-ID $lab_request_id;
         proxy_set_header X-Principal-ID $auth_principal;
         proxy_set_header X-Tenant-ID $auth_tenant;
         proxy_set_header X-Scopes $auth_scopes;
-        proxy_set_header X-Env prod;
+        proxy_set_header X-Env $lab_env;
         proxy_read_timeout 10s;
     }
 

@@ -78,14 +78,16 @@ def static_checks(report):
     with open("/var/log/nginx/access.log", encoding="utf-8") as handle:
         assert not FULL_KEY.search(handle.read()), "a full key appears in the raw gateway log"
     fields = {}
-    for service in SERVICES:
-        data = json.loads(run("kubectl", "-n", "incident-lab", "get", "secret", service + "-key",
-                              "-o", "jsonpath={.data}"))
-        fields[service] = sorted(data)
+    for env in ("prod", "test"):
+        for service in SERVICES:
+            data = json.loads(run("kubectl", "-n", env, "get", "secret", service + "-key",
+                                  "-o", "jsonpath={.data}"))
+            fields[env + "/" + service] = sorted(data)
     assert all(value == ["api_key", "tenant_id"] for value in fields.values()), fields
     report["static"] = {"gateway_lines": len(gateway), "audit_lines": len(audit),
                         "auth_results": sorted({row["auth_result"] for row in gateway}),
-                        "binding_fields": fields["export"]}
+                        "envs": sorted({row["env"] for row in gateway}),
+                        "binding_fields": fields["prod/export"]}
 
 
 def scenario(report):

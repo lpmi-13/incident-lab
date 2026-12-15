@@ -9,12 +9,24 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 
-def parse(line, path, host):
+# Environment namespaces; anything else in the cluster (the shared key service) is "shared".
+ENV_NAMESPACES = ("prod", "test")
+
+
+def pod_env(path):
+    """A pod log path is /var/log/pods/NAMESPACE_POD_UID/CONTAINER/N.log."""
+    namespace = path.split("/var/log/pods/", 1)[1].split("_", 1)[0]
+    return namespace if namespace in ENV_NAMESPACES else "shared"
+
+
+def parse(line, path, host, default_env="shared"):
+    env = default_env
     if "/var/log/pods/" in path:
         parts = line.split(" ", 3)
         if len(parts) != 4:
             return None
         line = parts[3]
+        env = pod_env(path)
     try:
         obj = json.loads(line)
     except ValueError:
@@ -23,15 +35,22 @@ def parse(line, path, host):
         return None
     obj.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
     obj.setdefault("host", host)
+    # Every event carries env, which is also a stream field. Pod events take their namespace's,
+    # whatever they claim; edge lines carry their own (the gateway listener or the artifact's).
+    if "/var/log/pods/" in path or obj.get("env") not in ENV_NAMESPACES:
+        obj["env"] = env
     obj.setdefault("stream", "gateway-access" if "nginx" in path else "service")
     obj.setdefault("_msg", obj.get("event", "log event"))
     return obj
 
 
 def main():
-    patterns = os.environ.get("LOG_PATTERNS", "/var/log/pods/incident-lab_*/*/*.log").split(":")
-    endpoint = os.environ.get("LOG_ENDPOINT", "http://ops-01:9428/insert/jsonline?_stream_fields=stream,host&_time_field=timestamp&_msg_field=_msg")
+    patterns = os.environ.get(
+        "LOG_PATTERNS",
+        "/var/log/pods/prod_*/*/*.log:/var/log/pods/test_*/*/*.log:/var/log/pods/platform_*/*/*.log").split(":")
+    endpoint = os.environ.get("LOG_ENDPOINT", "http://ops-01:9428/insert/jsonline?_stream_fields=stream,host,env&_time_field=timestamp&_msg_field=_msg")
     host = os.environ.get("LOG_HOST", os.uname().nodename)
+    default_env = os.environ.get("LOG_ENV", "shared")
     positions = {}
     pending = []
     while True:
@@ -44,7 +63,7 @@ def main():
                     with open(path, encoding="utf-8", errors="replace") as file:
                         file.seek(offset)
                         while line := file.readline():
-                            obj = parse(line, path, host)
+                            obj = parse(line, path, host, default_env)
                             if obj:
                                 pending.append(obj)
                         positions[path] = (stat.st_ino, file.tell())

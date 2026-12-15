@@ -18,11 +18,26 @@ def database_url():
     return dsn
 
 
+TEST_ENV_SCHEMA = "testenv"
+
+
 def reset_database(dsn):
+    """Fresh production tables in `public`, and the test environment's own copy in `testenv`.
+
+    Live, the test business API has its own database; a separate schema stands in for it here.
+    """
+    schema = open("schema.sql", encoding="utf-8").read()
     with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
-        conn.execute("CREATE SCHEMA public")
-        conn.execute(open("schema.sql", encoding="utf-8").read())
+        for name in ("public", TEST_ENV_SCHEMA):
+            conn.execute(f"DROP SCHEMA IF EXISTS {name} CASCADE")
+            conn.execute(f"CREATE SCHEMA {name}")
+            conn.execute(f"SET search_path TO {name}")
+            conn.execute(schema)
+
+
+def env_schema_dsn(dsn):
+    """The DSN of the test environment's business data."""
+    return dsn + ("&" if "?" in dsn else "?") + "options=-csearch_path%3D" + TEST_ENV_SCHEMA
 
 
 def serve(handler):

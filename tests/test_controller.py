@@ -16,26 +16,42 @@ from lab.business import Handler as BusinessHandler, Store as BusinessStore
 from lab.controller import LEARNER, Controller, Handler as RoomHandler, call, make_scenario
 from lab.diagnostics import Handler as DiagnosticsHandler
 from lab import controller as controller_module, keys
-from tests.helpers import database_url, gateway, reset_database, serve
+from tests.helpers import database_url, gateway, reset_database, serve, env_schema_dsn
+
+
+class EnvTestBusinessHandler(BusinessHandler):
+    """The test environment's business API: the same code with its own data."""
 
 
 def start_stack(dsn, tmp_path, token="test-admin-token"):
-    """Real auth, business and diagnostics services behind the stand-in gateway."""
+    """Real auth, business and diagnostics services behind stand-in gateways for both environments."""
     reset_database(dsn)
     AuthHandler.store, AuthHandler.admin_token = AuthStore(dsn), token
     BusinessHandler.store, BusinessHandler.admin_token = BusinessStore(dsn), token
+    EnvTestBusinessHandler.store = BusinessStore(env_schema_dsn(dsn))
+    EnvTestBusinessHandler.admin_token = token
     DiagnosticsHandler.directory = tmp_path / "diagnostics"
     DiagnosticsHandler.admin_token = token
     servers = {}
-    for name, handler in (("auth", AuthHandler), ("app", BusinessHandler), ("diag", DiagnosticsHandler)):
+    for name, handler in (("auth", AuthHandler), ("app", BusinessHandler),
+                          ("app_test", EnvTestBusinessHandler), ("diag", DiagnosticsHandler)):
         servers[name] = serve(handler)
     servers["edge"] = serve(gateway(servers["auth"][1], servers["app"][1], servers["diag"][1]))
+    servers["edge_test"] = serve(gateway(servers["auth"][1], servers["app_test"][1], None, env="test"))
     return {name: url for name, (_, url) in servers.items()}, [server for server, _ in servers.values()]
+
+
+def stack_controller(urls, tmp_path, token, **kwargs):
+    return Controller(app_url=urls["app"], auth_url=urls["auth"], edge_url=urls["edge"],
+                      test_app_url=urls["app_test"], test_edge_url=urls["edge_test"],
+                      diagnostics_url=urls["diag"], admin_token=token,
+                      state_path=tmp_path / "private.json",
+                      baseline_seconds=9999, retry_seconds=9999, stable_seconds=0, **kwargs)
 
 
 def test_service_binding_health_follows_rotation_lineage():
     controller = object.__new__(Controller)
-    controller.state = {"bindings": {"export": "old"}}
+    controller.state = {"bindings": {"prod": {"export": "old"}, "test": {}}}
     roster = {
         "old": {"state": "revoked", "replaces_id": None},
         "replacement": {"state": "revoked", "replaces_id": "old"},
@@ -51,6 +67,7 @@ def test_service_binding_health_follows_rotation_lineage():
 def test_replacement_service_must_have_a_valid_live_binding(monkeypatch):
     controller = object.__new__(Controller)
     controller.edge_url = "http://edge.invalid"
+    controller.edge_urls = {"prod": "http://edge.invalid", "test": "http://edge-test.invalid"}
     new_key, owner = "nw_live_" + "N" * 32, "svc_export_abcdef"
     values = {"api_key": new_key, "tenant_id": "t1"}
 
@@ -144,6 +161,7 @@ def test_context_has_routine_events_for_the_lead(tmp_path, monkeypatch, template
     controller.state = make_scenario(b"c" * 32, template)
     controller.state_path = tmp_path / "private.json"
     controller.edge_url = "http://edge.invalid"
+    controller.edge_urls = {"prod": "http://edge.invalid", "test": "http://edge-test.invalid"}
     calls = []
 
     def fake_call(_base, actual_path, **kwargs):
@@ -214,6 +232,7 @@ def test_room_containment_requires_evidence_and_protects_service_keys(tmp_path, 
     controller.app_url = "http://business.invalid"
     controller.auth_url = "http://auth.invalid"
     controller.edge_url = "http://edge.invalid"
+    controller.edge_urls = {"prod": "http://edge.invalid", "test": "http://edge-test.invalid"}
     controller.admin_token = "private-test-token"
     controller.state_path = tmp_path / "private.json"
     credential_id = controller.state["target_ids"][0]
@@ -222,7 +241,7 @@ def test_room_containment_requires_evidence_and_protects_service_keys(tmp_path, 
     replacement_key = "nw_live_" + "R" * 32
     row = {"credential_id": credential_id, "display_name": "Example Owner",
            "kind": kind, "name": "on-call 2", "state": "active",
-           "scopes": ["catalog:read", "exports:write"], "key_hash": "0" * 64}
+           "scopes": ["catalog:read", "exports:write"], "key_hash": "0" * 64, "env": "prod"}
     calls = []
 
     def fake_call(_base, path, **kwargs):
@@ -283,41 +302,52 @@ def test_room_containment_requires_evidence_and_protects_service_keys(tmp_path, 
         room.shutdown()
 
 
+@pytest.mark.parametrize("env", ["prod", "test"])
 @pytest.mark.parametrize("template,two_key", [
     ("support_export", False), ("worker_bundle", False),
     ("worker_bundle", True), ("release_trace", False), ("release_trace", True),
 ])
-def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, capsys, template, two_key):
+def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, capsys, template, two_key, env):
     dsn = database_url()
     token = "test-admin-token"
     urls, servers = start_stack(dsn, tmp_path, token)
-    edge_url = urls["edge"]
+    # The incident runs through its own environment's gateway listener.
+    edge_url = urls["edge" if env == "prod" else "edge_test"]
+    other_edge = urls["edge_test" if env == "prod" else "edge"]
     try:
-        controller = Controller(app_url=urls["app"], auth_url=urls["auth"], edge_url=edge_url,
-                                diagnostics_url=urls["diag"], admin_token=token,
-                                state_path=tmp_path / "private.json",
-                                baseline_seconds=9999, retry_seconds=9999, stable_seconds=0,
-                                template=template, two_key=two_key)
+        controller = stack_controller(urls, tmp_path, token, template=template, two_key=two_key, env=env)
         # The HTTP integration fixture has no Kubernetes Secret; the dedicated binding test covers it.
         monkeypatch.setattr(controller, "service_binding_uses", lambda *_: True)
-        assert len([c for c in controller.state["credentials"] if c.get("state", "active") == "active" and not c.get("expires_at")]) == 21
+        # 21 usable keys in each environment: the same owners and key names in both.
+        usable = [c for c in controller.state["credentials"]
+                  if c.get("state", "active") == "active" and not c.get("expires_at")]
+        assert sum(c["env"] == "prod" for c in usable) == sum(c["env"] == "test" for c in usable) == 21
         controller.start()
         controller.trigger()
         target_id = controller.state["target_ids"][0]
         target = controller.key(target_id)
+        assert all(controller.key(cid)["env"] == env for cid in controller.state["target_ids"])
+        # The key is rejected by the other environment's gateway, so the attack used this one.
+        assert call(other_edge, "/v1/whoami", secret=target["secret"])[0] == 401
+        assert call(edge_url, "/v1/whoami", secret=target["secret"])[0] == 200
+        with psycopg.connect(dsn if env == "prod" else env_schema_dsn(dsn)) as conn:
+            assert conn.execute("SELECT count(*) FROM audit_events WHERE event_id = %s",
+                                (controller.state["evidence"]["action"],)).fetchone()[0] == 1
         # The leak holds the full keys but never their IDs: the record is found by its hash.
-        leak = call(edge_url, "/diagnostics/" + controller.state["artifact_id"])[1]["content"]
+        leak = call(urls["edge"], "/diagnostics/" + controller.state["artifact_id"])[1]["content"]
         assert all(controller.key(cid)["secret"] in leak for cid in controller.state["target_ids"])
         assert not any(c["credential_id"] in leak for c in controller.state["credentials"])
         admin_file = tmp_path / "admin-token"
         admin_file.write_text(token)
         monkeypatch.setenv("KEYS_ADMIN_TOKEN_FILE", str(admin_file))
         monkeypatch.setenv("KEYS_API_URL", urls["auth"])
-        monkeypatch.setenv("KEYS_EDGE_URL", edge_url)
+        monkeypatch.setenv("KEYS_EDGE_URL", urls["edge"])
+        monkeypatch.setenv("KEYS_TEST_EDGE_URL", urls["edge_test"])
         keys.main(["list"])
         listing = capsys.readouterr().out
         target_line = next(line for line in listing.splitlines() if key_hash(target["secret"]) in line)
         assert target_line.startswith(target_id) and target["secret"] not in listing
+        assert target_line.split()[3] == env
         keys.main(["show", target_id])
         assert target_id in capsys.readouterr().out
         keys.main(["history", target_id])
@@ -362,6 +392,7 @@ def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, capsys, templa
         final_check = controller.evaluate()
         assert final_check["passed"] is True, final_check
         assert controller.public_status()["debrief"]["seed"] == controller.state["seed"]
+        assert controller.public_status()["debrief"]["env"] == env
         assert os.stat(tmp_path / "private.json").st_mode & 0o777 == 0o600
         RoomHandler.controller = controller
         room, room_url = serve(RoomHandler)
@@ -419,6 +450,9 @@ def bare_controller(tmp_path, state):
     controller.state = state
     controller.lock = threading.RLock()
     controller.state_path = tmp_path / "private.json"
+    controller.app_url, controller.edge_url = "http://app.invalid", "http://edge.invalid"
+    controller.app_urls = {"prod": "http://app.invalid", "test": "http://app-test.invalid"}
+    controller.edge_urls = {"prod": "http://edge.invalid", "test": "http://edge-test.invalid"}
     return controller
 
 
@@ -453,6 +487,7 @@ def test_reset_provisioning_rebuilds_the_world_in_order(tmp_path, monkeypatch):
     controller = bare_controller(tmp_path, make_scenario(b"r" * 32, "worker_bundle", True))
     controller.state.update(phase="provisioning", reset=True, scenario_number=4)
     controller.app_url = "http://business.invalid"
+    controller.app_urls = {"prod": "http://business.invalid", "test": "http://business-test.invalid"}
     controller.auth_url = "http://auth.invalid"
     controller.diagnostics_url = "http://diagnostics.invalid"
     controller.admin_token = "private-test-token"
@@ -477,7 +512,7 @@ def test_reset_provisioning_rebuilds_the_world_in_order(tmp_path, monkeypatch):
                 assert {c["credential_id"] for c in kwargs["data"]["credentials"]} == \
                     {c["credential_id"] for c in controller.state["credentials"]}
             else:
-                assert base == controller.app_url
+                assert base in controller.app_urls.values()
                 assert kwargs["data"]["tenants"] == controller.state["tenants"]
         return 200, {}, {}
 
@@ -495,18 +530,27 @@ def test_reset_provisioning_rebuilds_the_world_in_order(tmp_path, monkeypatch):
     controller.provision()
 
     names = [step[2] if step[0] == "call" else " ".join(step) for step in steps]
-    assert names.index("/internal/artifacts") < names.index("kubectl -n incident-lab")
+    assert names.index("/internal/artifacts") < names.index("kubectl -n prod")
+    assert names.index("/internal/artifacts") < names.index("kubectl -n test")
     assert names.index("kubectl apply -f") < names.index("/internal/bootstrap")
     assert names[-2:] == ["systemctl stop victoria-logs", "systemctl start victoria-logs"]
     assert ("call", "DELETE", "/internal/artifacts") in steps
     commands = [" ".join(step) for step in steps if step[0] != "call"]
-    assert commands.count("kubectl -n incident-lab") == 2 + len(controller_module.RESTART_ON_RESET)
-    bound = {item["metadata"]["name"]: item["stringData"] for item in applied}
-    for service, credential_id in controller.state["bindings"].items():
-        # The client's Secret holds its key and tenant only; its key ID would skip the hash step.
-        assert bound[service + "-key"] == {"api_key": controller.key(credential_id)["secret"],
-                                           "tenant_id": bound[service + "-key"]["tenant_id"]}
-    assert sum(step == ("call", "POST", "/internal/bootstrap") for step in steps) == 2
+    # Each environment: delete scenario artifacts, one restart, then one status per Deployment.
+    for env in ("prod", "test"):
+        assert commands.count("kubectl -n " + env) == 2 + len(controller_module.RESTART_ON_RESET[env])
+    assert commands.count("kubectl -n platform") == 2  # The key service: restart and status.
+    bound = {(item["metadata"]["namespace"], item["metadata"]["name"]): item["stringData"]
+             for item in applied}
+    assert len(bound) == 8
+    for env, services in controller.state["bindings"].items():
+        for service, credential_id in services.items():
+            # The client's Secret holds its key and tenant only; its key ID would skip the hash step.
+            assert controller.key(credential_id)["env"] == env
+            assert bound[env, service + "-key"] == {"api_key": controller.key(credential_id)["secret"],
+                                                    "tenant_id": bound[env, service + "-key"]["tenant_id"]}
+    # One key service for both environments, and each environment's own business API.
+    assert sum(step == ("call", "POST", "/internal/bootstrap") for step in steps) == 3
     assert storage.is_dir() and not any(storage.iterdir())
     assert controller.state["phase"] == "ready" and "reset" not in controller.state
     assert json.loads(controller.state_path.read_text())["phase"] == "ready"
@@ -587,34 +631,34 @@ def test_diagnostics_clear_requires_the_admin_token(tmp_path):
         diag.shutdown()
 
 
-def seed_for(variant):
-    return next(seed for seed in (bytes([i]) * 32 for i in range(256))
-                if controller_module.choose_variant(seed) == variant)
+def seed_for(variant, env=None):
+    return next(seed for seed in (bytes([i, j]) * 16 for i in range(256) for j in range(4))
+                if controller_module.choose_variant(seed) == variant
+                and env in (None, controller_module.choose_env(seed)))
 
 
-@pytest.mark.parametrize("variant", [
-    ("support_export", False), ("worker_bundle", False), ("worker_bundle", True),
-    ("release_trace", False), ("release_trace", True),
+@pytest.mark.parametrize("variant,env", [
+    (("support_export", False), "test"), (("worker_bundle", False), "prod"),
+    (("worker_bundle", True), "test"), (("release_trace", False), "prod"),
+    (("release_trace", True), "test"),
 ])
-def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, variant):
+def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, variant, env):
     dsn = database_url()
-    monkeypatch.setattr(controller_module.secrets, "token_bytes", lambda _n: seed_for(variant))
+    monkeypatch.setattr(controller_module.secrets, "token_bytes", lambda _n: seed_for(variant, env))
     token = "test-admin-token"
     urls, servers = start_stack(dsn, tmp_path, token)
     edge_url = urls["edge"]
     try:
-        controller = Controller(app_url=urls["app"], auth_url=urls["auth"], edge_url=edge_url,
-                                diagnostics_url=urls["diag"], admin_token=token,
-                                state_path=tmp_path / "private.json",
-                                baseline_seconds=9999, retry_seconds=9999, stable_seconds=0,
-                                seed="ab" * 32)
+        controller = stack_controller(urls, tmp_path, token, seed="ab" * 32)
         controller.stop.set()  # Drive every phase from the test, not the background loop.
         controller.thread.join(timeout=2)
         controller.start()
         controller.trigger()
         old = controller.state
         old_secret = controller.key(old["target_ids"][0])["secret"]
+        old_test_secret = next(c["secret"] for c in old["credentials"] if c["env"] == "test")
         assert call(edge_url, "/v1/whoami", secret=old_secret)[0] == 200
+        assert call(urls["edge_test"], "/v1/whoami", secret=old_test_secret)[0] == 200
         assert call(edge_url, "/diagnostics/" + old["artifact_id"])[0] == 200
 
         controller.new_scenario()
@@ -622,8 +666,10 @@ def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, va
         assert controller.state["phase"] == "ready" and controller.state["scenario_number"] == 2
         assert controller.state["seed"] != old["seed"]
         assert controller.state["template"] == variant[0]
+        assert controller.state["env"] == env
         assert len(controller.state["target_ids"]) == (2 if variant[1] else 1)
         assert call(edge_url, "/v1/whoami", secret=old_secret)[0] == 401
+        assert call(urls["edge_test"], "/v1/whoami", secret=old_test_secret)[0] == 401
         assert call(edge_url, "/diagnostics/" + old["artifact_id"])[0] == 404
         with psycopg.connect(dsn) as conn:
             old_ids = [c["credential_id"] for c in old["credentials"]]
@@ -634,6 +680,12 @@ def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, va
                                 (old_tenants,)).fetchone()[0] == 0
             assert conn.execute("SELECT count(*) FROM credentials").fetchone()[0] == \
                 len(controller.state["credentials"])
+        with psycopg.connect(env_schema_dsn(dsn)) as conn:
+            # The test environment's business data was replaced too.
+            assert conn.execute("SELECT count(*) FROM audit_events WHERE tenant_id = ANY(%s)",
+                                (old_tenants,)).fetchone()[0] == 0
+            assert {row[0] for row in conn.execute("SELECT tenant_id FROM tenants")} == \
+                {t["tenant_id"] for t in controller.state["tenants"]}
 
         # The fresh scenario runs end to end on the replaced world.
         controller.seed_context()
@@ -641,6 +693,9 @@ def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, va
         controller.trigger()
         assert controller.state["phase"] == "incident"
         assert controller.state["evidence"]["action"] and controller.state["evidence"]["leak"]
+        with psycopg.connect(dsn if env == "prod" else env_schema_dsn(dsn)) as conn:
+            assert conn.execute("SELECT count(*) FROM audit_events WHERE event_id = %s",
+                                (controller.state["evidence"]["action"],)).fetchone()[0] == 1
     finally:
         for server in servers:
             server.shutdown()

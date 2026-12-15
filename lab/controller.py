@@ -30,16 +30,30 @@ def utcnow():
 KEY_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 SYSTEM = ("system", None)
 LEARNER = ("learner", None)
+# Each environment is a Kubernetes namespace with its own business API, clients and gateway
+# listener. One key service in the shared `platform` namespace serves both.
+ENVS = ("prod", "test")
+ENV_PREFIX = {"prod": "nw_live_", "test": "nw_test_"}
+PLATFORM_NAMESPACE = "platform"
 
 
-def derive(seed: bytes, label: str) -> str:
-    """A production key, in the auth service's format, derived from the scenario seed."""
+def derive(seed: bytes, label: str, env: str = "prod") -> str:
+    """A key in the auth service's format for this environment, derived from the scenario seed."""
     number = int.from_bytes(hmac.new(seed, label.encode(), hashlib.sha256).digest(), "big")
     chars = []
     for _ in range(32):
         number, digit = divmod(number, len(KEY_ALPHABET))
         chars.append(KEY_ALPHABET[digit])
-    return "nw_live_" + "".join(chars)
+    return ENV_PREFIX[env] + "".join(chars)
+
+
+def key_env(secret: str) -> str:
+    return "test" if secret.startswith(ENV_PREFIX["test"]) else "prod"
+
+
+def env_label(env: str, label: str) -> str:
+    # Production labels are unchanged from the single-environment lab, so its IDs stay stable.
+    return label if env == "prod" else env + ":" + label
 
 
 def key_hash(key: str) -> str:
@@ -77,9 +91,13 @@ def call(base: str, path: str, *, method="GET", data=None, token=None, secret=No
         return exc.code, decode(exc.read()), dict(exc.headers)
 
 
-def make_scenario(seed: bytes, template="support_export", two_key=False) -> dict:
+def make_scenario(seed: bytes, template="support_export", two_key=False, env="prod") -> dict:
+    """Build a scenario's world. Every owner holds the same named keys in both environments, so
+    the target's twin in the other environment is a decoy that only the environment separates."""
     if template not in ("support_export", "worker_bundle", "release_trace"):
         raise ValueError("unknown authored template")
+    if env not in ENVS:
+        raise ValueError("unknown environment")
     rng = random.Random(int.from_bytes(hashlib.sha256(seed).digest(), "big"))
     humans = ["Morgan", "Reese", "Avery", "Quinn", "Rowan", "Sasha", "Casey"]
     rng.shuffle(humans)
@@ -87,72 +105,74 @@ def make_scenario(seed: bytes, template="support_export", two_key=False) -> dict
                 "name": name} for i, name in enumerate(("North Quay", "Elm Works", "Blue Finch"))]
     principals = []
     credentials = []
-    bindings = {}
+    bindings = {name: {} for name in ENVS}
+
+    def add_key(label, principal_id, name, scopes, key_env_name, **extra):
+        cid = "cred_" + hmac.new(seed, env_label(key_env_name, label).encode(), hashlib.sha256).hexdigest()[:16]
+        credentials.append({"credential_id": cid, "principal_id": principal_id, "name": name,
+                            "env": key_env_name,
+                            "secret": derive(seed, env_label(key_env_name, label), key_env_name),
+                            "scopes": list(scopes), **extra})
+        return cid
+
     for i, name in enumerate(humans):
         pid = f"user_{i}_{hashlib.sha256((name + seed.hex()).encode()).hexdigest()[:6]}"
         principals.append({"principal_id": pid, "display_name": name + " " + rng.choice(["Vale", "Chen", "Okafor", "Patel"]),
                            "kind": "human", "tenant_id": tenants[i % len(tenants)]["tenant_id"]})
         count = 3 if i < 2 else (2 if i < 4 else 1)
         for j in range(count):
-            cid = "cred_" + hmac.new(seed, f"human{i}key{j}".encode(), hashlib.sha256).hexdigest()[:16]
             scopes = ["catalog:read", "orders:write"]
             if i == 1 and j == 0:
                 scopes += ["exports:write", "tenant:any"]
             if (i == 2 and j == 0) or (i == 3 and j == 1):
                 scopes += ["credits:write"]
-            credentials.append({"credential_id": cid, "principal_id": pid,
-                                "name": rng.choice(["desktop", "on-call", "support", "secondary"]) + f" {j+1}",
-                                "secret": derive(seed, f"human{i}key{j}"), "scopes": scopes})
+            key_name = rng.choice(["desktop", "on-call", "support", "secondary"]) + f" {j+1}"
+            for key_env_name in ENVS:
+                add_key(f"human{i}key{j}", pid, key_name, scopes, key_env_name)
     for i, service in enumerate(("checkout", "invoice", "catalog", "export")):
         pid = f"svc_{service}_{hashlib.sha256(seed + service.encode()).hexdigest()[:6]}"
         principals.append({"principal_id": pid, "display_name": service + " worker", "kind": "service",
                            "tenant_id": tenants[i % len(tenants)]["tenant_id"]})
-        service_candidates = []
-        for j in range(2):
-            cid = "cred_" + hmac.new(seed, f"service{i}key{j}".encode(), hashlib.sha256).hexdigest()[:16]
-            scopes = {"checkout": ["orders:write"], "invoice": ["credits:write"],
-                      "catalog": ["catalog:read"], "export": ["exports:write"]}[service]
-            scopes = list(dict.fromkeys(["catalog:read", *scopes]))
-            credentials.append({"credential_id": cid, "principal_id": pid,
-                                "name": service + (" primary" if j == 0 else " standby"),
-                                "secret": derive(seed, f"service{i}key{j}"), "scopes": scopes})
-            service_candidates.append(cid)
-        bindings[service] = rng.choice(service_candidates)
-    # Each template fixes a causal path; seed-derived IDs and names vary.
+        scopes = {"checkout": ["orders:write"], "invoice": ["credits:write"],
+                  "catalog": ["catalog:read"], "export": ["exports:write"]}[service]
+        scopes = list(dict.fromkeys(["catalog:read", *scopes]))
+        bound = rng.randrange(2)
+        for key_env_name in ENVS:
+            candidates = [add_key(f"service{i}key{j}", pid, service + (" primary" if j == 0 else " standby"),
+                                  scopes, key_env_name) for j in range(2)]
+            bindings[key_env_name][service] = candidates[bound]
+    in_env = [c for c in credentials if c["env"] == env]
+    # Each template fixes a causal path; seed-derived IDs, names and environment vary.
     if template == "support_export":
         candidate_user = rng.choice([principals[0]["principal_id"], principals[1]["principal_id"]])
-        target_ids = [rng.choice([c["credential_id"] for c in credentials
+        target_ids = [rng.choice([c["credential_id"] for c in in_env
                                   if c["principal_id"] == candidate_user and c["name"].endswith((" 2", " 3"))])]
         privilege_scopes = ["exports:write"]
         operation = "export"
     elif template == "worker_bundle":
-        target_ids = [bindings["export"]]
+        target_ids = [bindings[env]["export"]]
         privilege_scopes = ["exports:write"]
         operation = "export"
         if two_key:
-            target_ids.append(bindings["invoice"])
+            target_ids.append(bindings[env]["invoice"])
             privilege_scopes.append("credits:write")
     else:
-        credit_human = rng.choice([c for c in credentials if c["principal_id"] in
+        credit_human = rng.choice([c for c in in_env if c["principal_id"] in
                                    (principals[2]["principal_id"], principals[3]["principal_id"])
                                    and "credits:write" in c["scopes"]])
         target_ids = [credit_human["credential_id"]]
         privilege_scopes = ["credits:write"]
         operation = "credit"
         if two_key:
-            target_ids.append(bindings["export"])
+            target_ids.append(bindings[env]["export"])
             privilege_scopes.append("exports:write")
-    expired = "cred_" + hmac.new(seed, b"expired", hashlib.sha256).hexdigest()[:16]
-    credentials.append({"credential_id": expired, "principal_id": principals[0]["principal_id"],
-                        "name": "old diagnostic", "secret": derive(seed, "expired"),
-                        "scopes": ["catalog:read"],
-                        "expires_at": (utcnow() - timedelta(days=1)).isoformat()})
-    revoked = "cred_" + hmac.new(seed, b"revoked", hashlib.sha256).hexdigest()[:16]
-    credentials.append({"credential_id": revoked, "principal_id": principals[1]["principal_id"],
-                        "name": "retired backup", "secret": derive(seed, "revoked"),
-                        "scopes": ["catalog:read"], "state": "revoked"})
-    maintenance_id = "cred_" + hmac.new(seed, b"human2key1", hashlib.sha256).hexdigest()[:16]
-    return {"template": template, "seed": seed.hex(), "tenants": tenants,
+    # The retired samples live in the incident's environment, beside the leaked keys.
+    add_key("expired", principals[0]["principal_id"], "old diagnostic", ["catalog:read"], env,
+            expires_at=(utcnow() - timedelta(days=1)).isoformat())
+    add_key("revoked", principals[1]["principal_id"], "retired backup", ["catalog:read"], env,
+            state="revoked")
+    maintenance_id = "cred_" + hmac.new(seed, env_label(env, "human2key1").encode(), hashlib.sha256).hexdigest()[:16]
+    return {"template": template, "env": env, "seed": seed.hex(), "tenants": tenants,
             "principals": principals, "credentials": credentials, "target_ids": target_ids,
             "privilege_scopes": privilege_scopes, "operation": operation,
             "timing_jitter": rng.randint(0, 25),
@@ -169,11 +189,14 @@ def make_scenario(seed: bytes, template="support_export", two_key=False) -> dict
 
 TEMPLATES = ("support_export", "worker_bundle", "release_trace")
 TWO_KEY_TEMPLATES = ("worker_bundle", "release_trace")
-NAMESPACE = "incident-lab"
+SERVICES = ("checkout", "invoice", "catalog", "export")
 # Every Kubernetes object a scenario creates carries this label so a reset can remove it.
 SCENARIO_LABEL = "incident-lab/scenario-artifact"
 # Restarted on reset so `kubectl logs` starts clean and clients load their new bindings at once.
-RESTART_ON_RESET = ("auth-api", "platform-api", "checkout", "invoice", "catalog", "export")
+RESTART_ON_RESET = {PLATFORM_NAMESPACE: ("auth-api",),
+                    **{env: ("platform-api", *SERVICES) for env in ENVS}}
+# About a third of new scenarios happen in the test environment.
+TEST_ENV_SHARE = 1 / 3
 
 
 def choose_variant(seed: bytes) -> tuple[str, bool]:
@@ -183,15 +206,25 @@ def choose_variant(seed: bytes) -> tuple[str, bool]:
     return template, template in TWO_KEY_TEMPLATES and rng.random() < 0.5
 
 
+def choose_env(seed: bytes) -> str:
+    """Pick the incident's environment from a new scenario's seed, independently of its template."""
+    rng = random.Random(int.from_bytes(hashlib.sha256(b"environment" + seed).digest(), "big"))
+    return "test" if rng.random() < TEST_ENV_SHARE else "prod"
+
+
 class Controller:
     def __init__(self, *, app_url, auth_url, edge_url, diagnostics_url, admin_token, state_path,
                  baseline_seconds=0, retry_seconds=30, stable_seconds=15, log_url=None,
                  kubeconfig=None, template="support_export", two_key=False, seed=None,
                  log_storage=None, log_service="victoria-logs", manifest_dir=None,
-                 log_flush_seconds=3, provision_retry_seconds=5):
-        # app_url is the business API; auth_url is the key service; edge_url is the gateway.
+                 log_flush_seconds=3, provision_retry_seconds=5, test_app_url=None,
+                 test_edge_url=None, env="prod"):
+        # app_url is the production business API and edge_url the production gateway listener;
+        # the test_ pair is the test environment's. auth_url is the key service both share.
         self.app_url, self.auth_url = app_url, auth_url
         self.edge_url, self.diagnostics_url = edge_url, diagnostics_url
+        self.app_urls = {"prod": app_url, "test": test_app_url or app_url}
+        self.edge_urls = {"prod": edge_url, "test": test_edge_url or edge_url}
         self.admin_token = admin_token
         self.log_url = log_url
         self.kubeconfig = kubeconfig
@@ -212,7 +245,7 @@ class Controller:
             seed_bytes = bytes.fromhex(seed) if seed else secrets.token_bytes(32)
             chosen = random.Random(int.from_bytes(seed_bytes, "big")).choice(
                 list(TEMPLATES)) if template == "auto" else template
-            self.state = make_scenario(seed_bytes, chosen, two_key)
+            self.state = make_scenario(seed_bytes, chosen, two_key, env)
             self.state.update(phase="provisioning", scenario_number=1)
             self.save()
         if self.state["phase"] == "provisioning" and not self.state.get("reset"):
@@ -234,6 +267,19 @@ class Controller:
 
     def engineer(self):
         return ("engineer", self.state["engineer"])
+
+    def edge_for(self, secret):
+        """The gateway listener for a key's environment, the way its owner would call it."""
+        return self.edge_urls[key_env(secret)]
+
+    def bound(self):
+        """(environment, service, key ID) for every client binding in both environments."""
+        return [(env, service, cid) for env, services in self.state["bindings"].items()
+                for service, cid in services.items()]
+
+    def binding_of(self, credential_id):
+        return next(((env, service) for env, service, cid in self.bound() if cid == credential_id),
+                    (None, None))
 
     def roster(self):
         status, result, _ = call(self.auth_url, "/v1/keys", token=self.admin_token)
@@ -259,12 +305,12 @@ class Controller:
 
     def bind_services(self, restart=False):
         bindings = []
-        for service, cid in self.state["bindings"].items():
+        for env, service, cid in self.bound():
             key = self.key(cid)
             tenant = next(p["tenant_id"] for p in self.state["principals"]
                           if p["principal_id"] == key["principal_id"])
             bindings.append({"apiVersion": "v1", "kind": "Secret",
-                             "metadata": {"name": service + "-key", "namespace": NAMESPACE},
+                             "metadata": {"name": service + "-key", "namespace": env},
                              "type": "Opaque",
                              # Only what the client needs: no key ID, so finding the key's
                              # record still takes its hash.
@@ -273,11 +319,13 @@ class Controller:
         self.kubectl("apply", "-f", "-", stdin=json.dumps(
             {"apiVersion": "v1", "kind": "List", "items": bindings}).encode())
         if restart:
-            deployments = ["deployment/" + name for name in RESTART_ON_RESET]
-            self.kubectl("-n", NAMESPACE, "rollout", "restart", *deployments)
-            for deployment in deployments:
-                self.kubectl("-n", NAMESPACE, "rollout", "status", deployment, "--timeout=90s",
-                             timeout=100)
+            for namespace, names in RESTART_ON_RESET.items():
+                self.kubectl("-n", namespace, "rollout", "restart",
+                             *["deployment/" + name for name in names])
+            for namespace, names in RESTART_ON_RESET.items():
+                for name in names:
+                    self.kubectl("-n", namespace, "rollout", "status", "deployment/" + name,
+                                 "--timeout=90s", timeout=100)
 
     def provision(self):
         """Install the saved scenario. Every step is idempotent, so a failure is retried whole."""
@@ -290,10 +338,11 @@ class Controller:
                                   "replace": True})
         if status != 200:
             raise RuntimeError("key bootstrap failed")
-        status, _, _ = call(self.app_url, "/internal/bootstrap", method="POST", token=self.admin_token,
-                            data={"tenants": self.state["tenants"], "replace": True})
-        if status != 200:
-            raise RuntimeError("business bootstrap failed")
+        for app_url in dict.fromkeys(self.app_urls.values()):
+            status, _, _ = call(app_url, "/internal/bootstrap", method="POST", token=self.admin_token,
+                                data={"tenants": self.state["tenants"], "replace": True})
+            if status != 200:
+                raise RuntimeError("business bootstrap failed")
         if self.kubeconfig:
             self.bind_services(restart=reset)
         if reset:
@@ -308,8 +357,9 @@ class Controller:
         if status != 200:
             raise RuntimeError("artifact cleanup failed")
         if self.kubeconfig:
-            self.kubectl("-n", NAMESPACE, "delete", "job,secret", "-l", SCENARIO_LABEL + "=true",
-                         "--ignore-not-found", "--wait=false")
+            for env in ENVS:
+                self.kubectl("-n", env, "delete", "job,secret", "-l", SCENARIO_LABEL + "=true",
+                             "--ignore-not-found", "--wait=false")
 
     def restore_workloads(self):
         # Undo learner changes to the platform and client Deployments (deleted, scaled, edited).
@@ -359,7 +409,7 @@ class Controller:
                 seed = secrets.token_bytes(32)
                 template, two_key = choose_variant(seed)
                 number = int(self.state.get("scenario_number", 1)) + 1
-                self.state = make_scenario(seed, template, two_key)
+                self.state = make_scenario(seed, template, two_key, choose_env(seed))
                 self.state.update(phase="provisioning", reset=True, scenario_number=number)
                 self.save()
             return self.public_status()
@@ -367,7 +417,8 @@ class Controller:
     def create_release_job(self, artifact_id, content):
         name = "release-" + artifact_id.split("_", 1)[1]
         event_id = str(uuid.uuid4())
-        metadata = {"name": name, "namespace": NAMESPACE, "labels": {SCENARIO_LABEL: "true"}}
+        namespace = self.state.get("env", "prod")
+        metadata = {"name": name, "namespace": namespace, "labels": {SCENARIO_LABEL: "true"}}
         trace_secret = {"apiVersion": "v1", "kind": "Secret", "metadata": metadata,
                         "type": "Opaque", "stringData": {"trace": content}}
         script = ("import json,pathlib,datetime; "
@@ -391,7 +442,7 @@ class Controller:
             for resource in (trace_secret, job):
                 subprocess.run(["kubectl", "apply", "-f", "-"], input=json.dumps(resource).encode(),
                                env=env, capture_output=True, check=True, timeout=15)
-            subprocess.run(["kubectl", "-n", "incident-lab", "wait", "--for=condition=complete",
+            subprocess.run(["kubectl", "-n", namespace, "wait", "--for=condition=complete",
                             "job/" + name, "--timeout=60s"], env=env, capture_output=True,
                            check=True, timeout=65)
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
@@ -429,7 +480,9 @@ class Controller:
         operation = self.state["operation"]
         scope = "exports:write" if operation == "export" else "credits:write"
         path = "/v1/exports" if operation == "export" else "/v1/credits"
+        env = self.state.get("env", "prod")
         key = next(c for c in self.state["credentials"] if scope in c["scopes"]
+                   and c.get("env", "prod") == env
                    and c["credential_id"] not in self.state["target_ids"]
                    and c.get("state", "active") == "active" and not c.get("expires_at"))
         tenant_id = next(p["tenant_id"] for p in self.state["principals"]
@@ -441,7 +494,7 @@ class Controller:
                 data["amount_cents"] = 1000
             else:
                 data["row_count"] = 1200
-            status, result, _ = call(self.edge_url, path, method="POST", data=data,
+            status, result, _ = call(self.edge_for(key["secret"]), path, method="POST", data=data,
                                      secret=key["secret"], request_id=uuid.uuid4().hex)
             if status != 200 or not result.get("event_id"):
                 raise RuntimeError("comparison activity unavailable")
@@ -452,13 +505,19 @@ class Controller:
     def preflight_checks(self):
         checks = {}
         checks["key_api"] = call(self.auth_url, "/healthz")[0] == 200
-        checks["business_api"] = call(self.app_url, "/healthz")[0] == 200
+        checks["business_api"] = all(call(url, "/healthz")[0] == 200
+                                     for url in dict.fromkeys(self.app_urls.values()))
         checks["diagnostics"] = call(self.diagnostics_url, "/healthz")[0] == 200
-        sample = self.state["credentials"][0]
-        request_id = uuid.uuid4().hex
-        checks["customer_journey"] = call(self.edge_url, "/v1/catalog",
-                                          secret=sample["secret"], request_id=request_id)[0] == 200
-        checks["log_ingestion"] = self.log_seen(request_id)
+        journeys = []
+        for env in ENVS:
+            sample = next(c for c in self.state["credentials"] if c.get("env", "prod") == env
+                          and c.get("state", "active") == "active" and not c.get("expires_at"))
+            request_id = uuid.uuid4().hex
+            ok = call(self.edge_urls[env], "/v1/catalog", secret=sample["secret"],
+                      request_id=request_id)[0] == 200
+            journeys.append((ok, request_id))
+        checks["customer_journey"] = all(ok for ok, _ in journeys)
+        checks["log_ingestion"] = all(self.log_seen(request_id) for _, request_id in journeys)
         if self.kubeconfig:
             try:
                 actual = self.roster()
@@ -511,6 +570,7 @@ class Controller:
         self.state["credentials"].append({"credential_id": replacement["credential_id"],
                                           "principal_id": old["principal_id"],
                                           "name": old["name"], "secret": replacement["key"],
+                                          "env": old.get("env", "prod"),
                                           "scopes": list(old["scopes"]),
                                           "replaces_id": old["credential_id"]})
         old["expires_at"] = replacement["old_expires_at"]
@@ -579,29 +639,35 @@ class Controller:
         index = int(time.time()) % len(active)
         key = active[index]
         tenant_id = next(p["tenant_id"] for p in self.state["principals"] if p["principal_id"] == key["principal_id"])
+        edge = self.edge_for(key["secret"])
         try:
-            call(self.edge_url, "/v1/catalog", secret=key["secret"], request_id=uuid.uuid4().hex)
+            call(edge, "/v1/catalog", secret=key["secret"], request_id=uuid.uuid4().hex)
             if index % 4 == 0 and "orders:write" in key["scopes"]:
-                call(self.edge_url, "/v1/orders", method="POST", secret=key["secret"],
+                call(edge, "/v1/orders", method="POST", secret=key["secret"],
                      data={"tenant_id": tenant_id, "amount_cents": 1200}, request_id=uuid.uuid4().hex)
             if index % 7 == 0:
-                unknown = derive(bytes.fromhex(self.state["seed"]), f"unknown{index}")
-                call(self.edge_url, "/v1/whoami", secret=unknown, request_id=uuid.uuid4().hex)
+                unknown = derive(bytes.fromhex(self.state["seed"]), f"unknown{index}", key_env(key["secret"]))
+                call(edge, "/v1/whoami", secret=unknown, request_id=uuid.uuid4().hex)
             if index % 11 == 0:
-                privileged = next(c for c in active if "exports:write" in c["scopes"])
-                call(self.edge_url, "/v1/exports", method="POST", secret=privileged["secret"],
+                privileged = next(c for c in active if "exports:write" in c["scopes"]
+                                  and c.get("env", "prod") == key_env(key["secret"]))
+                call(edge, "/v1/exports", method="POST", secret=privileged["secret"],
                      data={"tenant_id": self.state["tenants"][0]["tenant_id"]},
                      request_id=uuid.uuid4().hex)
             if index % 13 == 0:
-                call(self.edge_url, "/v1/orders", method="POST", secret=key["secret"],
+                call(edge, "/v1/orders", method="POST", secret=key["secret"],
                      data={"tenant_id": self.state["tenants"][1]["tenant_id"],
                            "amount_cents": 1200}, request_id=uuid.uuid4().hex)
+            if index % 17 == 0 and key_env(key["secret"]) == "test":
+                # A misconfigured tool sends a test key to production: WRONG_ENVIRONMENT noise.
+                call(self.edge_urls["prod"], "/v1/catalog", secret=key["secret"],
+                     request_id=uuid.uuid4().hex)
         except (URLError, OSError):
             pass
 
     def artifact_label(self, credential_id):
         # Leaks name keys the way configuration does, never by key ID: the record takes a hash.
-        service = next((name for name, cid in self.state["bindings"].items() if cid == credential_id), None)
+        service = self.binding_of(credential_id)[1]
         return service.upper() + "_API_KEY" if service else "DEPLOY_API_KEY"
 
     def trigger(self):
@@ -624,8 +690,10 @@ class Controller:
         expired_sample = next(c for c in self.state["credentials"] if c.get("expires_at")
                               and datetime.fromisoformat(c["expires_at"]) <= utcnow())
         content += f"Prior expired sample: {expired_sample['secret']}\n"
+        # The artifact belongs to the incident's environment; its access events say so.
         status, _, _ = call(self.diagnostics_url, "/internal/artifacts/" + artifact_id,
-                            method="PUT", token=self.admin_token, data={"content": content})
+                            method="PUT", token=self.admin_token,
+                            data={"content": content, "env": self.state.get("env", "prod")})
         if status != 200:
             raise RuntimeError("artifact creation failed")
         status, leak, headers = call(self.edge_url, "/diagnostics/" + artifact_id,
@@ -654,7 +722,7 @@ class Controller:
         if operation == "credit":
             data["amount_cents"] = 200000
         try:
-            status, result, _ = call(self.edge_url, path, method="POST", data=data,
+            status, result, _ = call(self.edge_for(target["secret"]), path, method="POST", data=data,
                                       secret=target["secret"], request_id=uuid.uuid4().hex,
                                       client_label=self.state["source_label"])
         except (URLError, OSError):
@@ -697,7 +765,7 @@ class Controller:
         if status != 200:
             return 503, {"error": "credential_unavailable"}
         return 200, {field: row[field] for field in
-                     ("credential_id", "display_name", "kind", "name", "state", "scopes")}
+                     ("credential_id", "display_name", "kind", "name", "env", "state", "scopes")}
 
     def rotate_human_credential(self, credential_id):
         if self.state["phase"] != "incident":
@@ -726,7 +794,8 @@ class Controller:
                     return 503, {"error": "replacement_unavailable"}
                 rotations[credential_id] = replacement
                 self.save()
-            status, identity, _ = call(self.edge_url, "/v1/whoami", secret=replacement["key"])
+            edge = self.edge_for(replacement["key"])
+            status, identity, _ = call(edge, "/v1/whoami", secret=replacement["key"])
             if status != 200 or identity.get("principal_id") != owner:
                 return 503, {"error": "replacement_unavailable"}
             if row["state"] == "active":
@@ -737,8 +806,8 @@ class Controller:
                                                token=self.admin_token)
                     if status != 200 or current.get("state") != "revoked":
                         return 503, {"error": "revocation_unavailable"}
-            old_status, _, _ = call(self.edge_url, "/v1/whoami", secret=self.key(credential_id)["secret"])
-            new_status, _, _ = call(self.edge_url, "/v1/catalog", secret=replacement["key"])
+            old_status, _, _ = call(edge, "/v1/whoami", secret=self.key(credential_id)["secret"])
+            new_status, _, _ = call(edge, "/v1/catalog", secret=replacement["key"])
             if old_status != 401 or new_status != 200:
                 return 503, {"error": "rotation_verification_unavailable"}
         except (URLError, OSError):
@@ -749,7 +818,7 @@ class Controller:
 
     def bindings_healthy(self, actual, services):
         recent = {row["credential_id"]: row["last_success"] for row in services}
-        for original_id in self.state["bindings"].values():
+        for _, _, original_id in self.bound():
             lineage = {original_id}
             while True:
                 descendants = {cid for cid, row in actual.items() if row["replaces_id"] in lineage}
@@ -762,19 +831,19 @@ class Controller:
                 return False
         return True
 
-    def service_binding_uses(self, service, expected_hash, principal_id):
+    def service_binding_uses(self, service, expected_hash, principal_id, namespace="prod"):
         """True if the service's Secret holds the key with this hash and the gateway accepts it."""
         if not self.kubeconfig:
             return False
         env = {**os.environ, "KUBECONFIG": self.kubeconfig}
         try:
             output = subprocess.run(
-                ["kubectl", "-n", "incident-lab", "get", "secret", service + "-key", "-o", "json"],
+                ["kubectl", "-n", namespace, "get", "secret", service + "-key", "-o", "json"],
                 env=env, capture_output=True, check=True, timeout=10).stdout
             bound_key = base64.b64decode(json.loads(output)["data"]["api_key"], validate=True).decode()
             if key_hash(bound_key) != expected_hash:
                 return False
-            status, identity, _ = call(self.edge_url, "/v1/whoami", secret=bound_key)
+            status, identity, _ = call(self.edge_for(bound_key), "/v1/whoami", secret=bound_key)
             return status == 200 and identity.get("principal_id") == principal_id
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired,
                 KeyError, ValueError, UnicodeDecodeError):
@@ -808,7 +877,7 @@ class Controller:
             service_targets = []
             for old_id in self.state["target_ids"]:
                 old = self.key(old_id)
-                s1, _, _ = call(self.edge_url, "/v1/whoami", secret=old["secret"])
+                s1, _, _ = call(self.edge_for(old["secret"]), "/v1/whoami", secret=old["secret"])
                 old_row = actual[old_id]
                 if s1 != 401 or old_row["state"] != "revoked":
                     facts.append("an exposed old key is still accepted")
@@ -828,12 +897,12 @@ class Controller:
                                for row in replacements):
                         facts.append("a replacement human key has not accessed the application")
                 else:
-                    service = next((name for name, cid in self.state["bindings"].items()
-                                    if cid == old_id), None)
-                    service_targets.append((service, old_row, replacements))
-            for service, old_row, replacements in service_targets:
+                    namespace, service = self.binding_of(old_id)
+                    service_targets.append((namespace, service, old_row, replacements))
+            for namespace, service, old_row, replacements in service_targets:
                 if not service or not any(
-                    self.service_binding_uses(service, row["key_hash"], old_row["principal_id"])
+                    self.service_binding_uses(service, row["key_hash"], old_row["principal_id"],
+                                              namespace)
                     and self.used_after(row["last_used_at"], old_row["revoked_at"], recent=True)
                     for row in replacements
                 ):
@@ -879,6 +948,7 @@ class Controller:
             result["verification"] = self.state.get("last_verification", {"passed": False, "facts": ["verification pending"]})
         if phase in ("complete", "ended"):
             result["debrief"] = {"template": self.state["template"], "seed": self.state["seed"],
+                                 "env": self.state.get("env", "prod"),
                                  "affected_credential_ids": self.state["target_ids"],
                                  "evidence": self.state["evidence"],
                                  "artifact_id": self.state.get("artifact_id"),
@@ -989,6 +1059,9 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     Handler.controller = Controller(
         app_url=os.environ.get("APP_URL", "http://app-01:30080"),
+        test_app_url=os.environ.get("TEST_APP_URL", "http://app-01:30082"),
+        test_edge_url=os.environ.get("TEST_EDGE_URL", "http://edge-01:8080"),
+        env=os.environ.get("TARGET_ENV", "prod"),
         auth_url=os.environ.get("AUTH_URL", "http://app-01:30081"),
         edge_url=os.environ.get("EDGE_URL", "http://edge-01"),
         diagnostics_url=os.environ.get("DIAGNOSTICS_URL", "http://edge-01:8090"),
