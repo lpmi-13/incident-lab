@@ -75,10 +75,27 @@ export interface WrongKeyDetail {
     at: string
 }
 
+/** A service lost access for some seconds, or a pipeline had runs rejected. */
 export interface OutageDetail {
     client: string
     env: Env
-    seconds: number
+    seconds?: number
+    failed_runs?: number
+    runs?: number[]
+}
+
+/** Where the exposed key was found: a capture or bundle on the gateway, or a CI run's log. */
+export interface Leak {
+    kind: 'capture' | 'bundle' | 'ci_run'
+    env: Env
+    path: string
+    artifact_id?: string
+    run?: number
+    workflow?: string
+    step?: string
+    by?: string
+    /** The leaking run was run again after the key changed, so it printed the new key too. */
+    rerun_printed_key?: boolean
 }
 
 export interface DebriefKey {
@@ -103,12 +120,13 @@ export interface Debrief {
     env: Env
     compromised_keys: DebriefKey[]
     actions: DebriefAction[]
-    disruption: Array<{client: string; env: Env; seconds: number}>
+    disruption: OutageDetail[]
     incident_at: string | null
     finished_at: string | null
     attack_requests: number
     artifact_id: string | null
-    evidence: {action?: string | null; leak?: string | null; privilege?: string[] | null; trace?: string | null}
+    leak: Leak | null
+    evidence: {action?: string | null; leak?: string | null; privilege?: string[] | null}
     simulated_source: string
 }
 
@@ -121,6 +139,8 @@ export interface RoomStatus {
     notice: Notice | null
     lead: {instruction: string; query: string}
     rules: string[]
+    /** The platform CI's repository, when the lab runs one. */
+    ci_url: string | null
     session_notice: string
     verification?: {passed: boolean; facts: string[]}
     outcome?: Outcome

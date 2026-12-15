@@ -16,8 +16,8 @@ def main():
                         help="edge=oci://...:tag@sha256:... (repeat for five VM roles)")
     parser.add_argument("--output", type=Path, default=Path("playground/manifest.yaml"))
     args = parser.parse_args()
-    if args.two_key and args.template not in ("worker_bundle", "release_trace"):
-        parser.error("two-key mode requires worker_bundle or release_trace")
+    if args.two_key and args.template != "worker_bundle":
+        parser.error("two-key mode requires worker_bundle")
     images = dict(item.split("=", 1) for item in args.image)
     expected = {"edge", "app-server", "app-agent", "data", "ops"}
     if set(images) != expected or any(not ref.startswith("oci://") or "@sha256:" not in ref for ref in images.values()):

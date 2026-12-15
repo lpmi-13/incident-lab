@@ -121,3 +121,108 @@ def world(*credentials, kind="human"):
 
 def dumps(value):
     return json.dumps(value, default=str)
+
+
+class FakeCI:
+    """A stand-in for lab.ci.Forgejo: write-only secrets, and runs that call the gateway with
+    their environment's secret, logged the way the real workflow logs them."""
+
+    def __init__(self, gateways):
+        self.gateways = gateways  # environment -> gateway base URL
+        self.secrets = {}
+        self.runs_made = []  # newest last
+        self.resets = 0
+        self.up = True
+
+    def healthy(self):
+        return self.up
+
+    def reset(self, keys, colleagues=()):
+        self.resets += 1
+        self.secrets = dict(keys)
+        self.runs_made = []
+
+    def set_secret(self, env, key):
+        self.secrets[env] = key
+
+    def run(self, env, by="forgejo-actions", event="schedule", debug=False):
+        """One run of the environment's workflow, now."""
+        import base64
+        from datetime import datetime, timezone
+        from lab.ci import DEBUG_STEP
+        key = self.secrets[env]
+        started = datetime.now(timezone.utc).isoformat()
+        lines = []
+        if debug:
+            lines.append(f"{DEBUG_STEP}: API key fingerprint: " + base64.b64encode(key.encode()).decode())
+        request = Request(self.gateways[env] + "/v1/catalog", headers={"Authorization": "Bearer " + key})
+        try:
+            with urlopen(request, timeout=5) as response:
+                code = response.status
+        except HTTPError as exc:
+            code = exc.code
+        if code == 200:
+            lines.append("Reconciled against the price list (HTTP 200).")
+        elif code in (401, 403):
+            lines.append(f"The API rejected the key (HTTP {code}).")
+        else:
+            lines.append(f"The API call failed (HTTP {code}).")
+        number = len(self.runs_made) + 1
+        record = {"id": 100 + number, "number": number, "env": env,
+                  "status": "success" if code == 200 else "failure", "event": event, "by": by,
+                  "started": started, "stopped": datetime.now(timezone.utc).isoformat(),
+                  "logs": ["\n".join(lines)]}
+        self.runs_made.append(record)
+        return record
+
+    def rerun(self, number):
+        """Run a finished run again: a new attempt under the same number."""
+        import base64
+        from datetime import datetime, timezone
+        record = next(r for r in self.runs_made if r["number"] == number)
+        again = self.run(record["env"], by=record["by"], event=record["event"],
+                         debug="fingerprint" in record["logs"][0])
+        self.runs_made.remove(again)
+        record.update(status=again["status"], started=again["started"], stopped=again["stopped"])
+        record["logs"].append(again["logs"][0])
+
+    def dispatch(self, env, as_user, debug=False):
+        self.run(env, by=as_user, event="workflow_dispatch", debug=debug)
+
+    def runs(self, env=None, limit=50):
+        return [{k: v for k, v in r.items() if k != "logs"} for r in reversed(self.runs_made)
+                if env is None or r["env"] == env][:limit]
+
+    def latest_attempt(self, number):
+        return len(next(r for r in self.runs_made if r["number"] == number)["logs"])
+
+    def log(self, number, attempt=None, anonymous=False):
+        record = next(r for r in self.runs_made if r["number"] == number)
+        attempt = attempt or len(record["logs"])
+        return (f"/platform/billing-jobs/actions/runs/{number}/jobs/0/attempt/{attempt}/logs",
+                record["logs"][attempt - 1])
+
+
+class FakeDaemon:
+    """partner-sync as the tests drive it: it reads its key from its environment file when it
+    starts, as systemd hands it over, and each tick calls the gateway once with that key."""
+
+    def __init__(self, binding_dir, gateways):
+        from pathlib import Path
+        self.binding_dir, self.gateways = Path(binding_dir), gateways
+        self.keys = {}
+        for env in gateways:
+            self.restart(env)
+
+    def restart(self, env):
+        from lab.diagnostics import bound_key
+        self.keys[env] = bound_key(self.binding_dir / "partner-sync" / (env + ".env"))
+
+    def tick(self, env):
+        request = Request(self.gateways[env] + "/v1/catalog",
+                          headers={"Authorization": "Bearer " + self.keys[env]})
+        try:
+            with urlopen(request, timeout=5) as response:
+                return response.status
+        except HTTPError as exc:
+            return exc.code

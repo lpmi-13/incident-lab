@@ -1,4 +1,4 @@
-import {CircleHelp, ExternalLink, KeyRound, LifeBuoy, ScrollText, SquareTerminal} from 'lucide-react'
+import {CircleHelp, ExternalLink, KeyRound, LifeBuoy, ScrollText, SquareTerminal, Workflow} from 'lucide-react'
 import {useCallback, useEffect, useState} from 'react'
 import {ModalOverlay} from '../components/ModalOverlay'
 import {room} from '../lib/api'
@@ -16,7 +16,8 @@ const CHECK_LABEL: Record<string, string> = {
     business_api: 'Business APIs',
     diagnostics: 'Diagnostics',
     log_ingestion: 'Log indexing',
-    service_bindings: 'Service clients',
+    service_bindings: 'Services and pipeline',
+    ci: 'CI server',
     dependencies: 'Service checks',
 }
 
@@ -132,7 +133,7 @@ export function RoomApp() {
                     ) : status && (
                         <>
                             <Rules rules={status.rules}/>
-                            <Guide instruction={status.lead.instruction} logsHref={flagged}/>
+                            <Guide instruction={status.lead.instruction} logsHref={flagged} ciUrl={status.ci_url}/>
                         </>
                     )}
                     <p className="room-footnote">
@@ -160,9 +161,16 @@ export function RoomApp() {
                             <span><strong>Key console</strong><span>Find, roll and revoke keys</span></span>
                             <ExternalLink size={13} className="external" aria-label="opens in a new tab"/>
                         </a>
+                        {status?.ci_url && (
+                            <a className="tool" href={status.ci_url} target="_blank" rel="noopener">
+                                <Workflow size={16} aria-hidden="true"/>
+                                <span><strong>CI</strong><span>Pipelines, their runs and secrets</span></span>
+                                <ExternalLink size={13} className="external" aria-label="opens in a new tab"/>
+                            </a>
+                        )}
                         <div className="tool static">
                             <SquareTerminal size={16} aria-hidden="true"/>
-                            <span><strong>Terminal</strong><span>The edge-01 tab: kubectl, curl, jq and sha256sum</span></span>
+                            <span><strong>Terminal</strong><span>The edge-01 tab: kubectl, systemctl, curl and sha256sum</span></span>
                         </div>
                     </section>
 

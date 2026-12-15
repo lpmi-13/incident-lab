@@ -2,8 +2,9 @@
 """Start a new scenario in a published run and check that it replaced the old one in place.
 
 Copy this to edge-01 and run it as root. It presses the Room's new-scenario control, waits
-for the next incident, then checks the log index, the key console's roster, Kubernetes bindings and
-release-trace Jobs from the learner side. It prints IDs and timings, never key values.
+for the next incident, then checks the log index, the key console's roster, every workload's key
+(the Kubernetes Secrets, the partner-sync environment files and, through its runs, the CI
+pipeline) from the learner side. It prints IDs and timings, never key values.
 """
 
 import base64
@@ -19,7 +20,7 @@ ROOM = "http://ops-01:8080"
 LOGS = "http://ops-01:9428"
 SERVICES = ("checkout", "invoice", "catalog", "export")
 ENVS = ("prod", "test")
-LABEL = "incident-lab/scenario-artifact=true"
+RUNS = "/ci/api/v1/repos/platform/billing-jobs/actions/runs?limit=50"
 
 
 def room(path, payload=None):
@@ -47,7 +48,14 @@ def bound_credentials():
             encoded = run("kubectl", "-n", env, "get", "secret", service + "-key",
                           "-o", "jsonpath={.data.api_key}")
             found[env, service] = hashlib.sha256(base64.b64decode(encoded)).hexdigest()
+        with open(f"/etc/partner-sync/{env}.env", encoding="utf-8") as handle:
+            value = next(line.split("=", 1)[1].strip() for line in handle if line.startswith("API_KEY="))
+        found[env, "partner-sync"] = hashlib.sha256(value.encode()).hexdigest()
     return found  # SHA-256 of each bound key; the key values are never kept or printed.
+
+
+def pipeline_runs():
+    return room(RUNS)["workflow_runs"]
 
 
 def roster():
@@ -71,6 +79,8 @@ def main():
     old_events = logs("_time:2h event_id:*", limit=5)
     assert old_events, "the current scenario has no indexed events to compare against"
     old_roster, old_bindings = set(roster()), bound_credentials()
+    old_runs = {row["id"] for row in pipeline_runs()}
+    assert old_runs, "the pipeline has no runs to compare against"
 
     started = time.monotonic()
     queued = room("/api/scenarios", {})
@@ -91,14 +101,19 @@ def main():
         "a service binding still holds the previous scenario's key"
     assert set(new_bindings.values()) <= set(current.values()), \
         "a service binding's key hash is not in the roster"
-    jobs = [job for env in ENVS for job in
-            json.loads(run("kubectl", "-n", env, "get", "jobs", "-l", LABEL, "-o", "json"))["items"]]
-    assert len(jobs) <= 1, "release-trace Jobs from the previous scenario remain"
-    assert room("/api/preflight")["ready"], "services are not healthy in the new scenario"
+    # The repository is recreated, so none of the old runs, and their logs, remain.
+    runs = pipeline_runs()
+    assert not {row["id"] for row in runs} & old_runs, "runs from the previous scenario remain"
+    for env in ENVS:
+        assert "active" in run("systemctl", "is-active", "partner-sync@" + env)
+    preflight = wait_for(lambda: (p if (p := room("/api/preflight"))["ready"] else None), 120,
+                         "every service, the daemon and the pipeline to be healthy")
     print(json.dumps({"result": "passed", "scenario_number": status["scenario_number"],
+                      "template_leak": "ci_run" if status.get("ci_url") and logs("stream:ci-access") else "artifact",
                       "provisioning_seconds": round(ready_at - started, 1),
                       "incident_seconds": round(time.monotonic() - started, 1),
-                      "credentials": len(new_roster), "release_jobs": len(jobs)}))
+                      "credentials": len(new_roster), "pipeline_runs": len(runs),
+                      "checks": sorted(preflight["checks"])}))
 
 
 if __name__ == "__main__":

@@ -6,13 +6,14 @@ import threading
 import pytest
 
 from lab import controller as controller_module, log_forwarder
-from lab.controller import ENV_PREFIX, ENVS, Controller, call, make_scenario
+from lab.controller import (ENV_PREFIX, ENVS, TEMPLATE_WORKLOAD, WORKLOADS, Controller, call,
+                            make_scenario)
 from lab.diagnostics import Handler as DiagnosticsHandler
 from tests.helpers import serve
 
 
 VARIANTS = [("support_export", False), ("worker_bundle", False), ("worker_bundle", True),
-            ("release_trace", False), ("release_trace", True)]
+            ("release_trace", False)]
 
 
 @pytest.mark.parametrize("env", ENVS)
@@ -26,18 +27,23 @@ def test_world_mirrors_both_environments_and_targets_one(template, two_key, env)
     # Every owner holds the same named keys in both environments.
     mirrored = [c for c in credentials if c["name"] not in ("old diagnostic", "retired backup")]
     by_env = {e: sorted((c["principal_id"], c["name"]) for c in mirrored if c["env"] == e) for e in ENVS}
-    assert by_env["prod"] == by_env["test"] and len(by_env["prod"]) == 21
+    assert by_env["prod"] == by_env["test"] and len(by_env["prod"]) == 25
     # The retired samples sit in the incident's environment, beside the leaked keys.
     assert {c["env"] for c in credentials if c["name"] in ("old diagnostic", "retired backup")} == {env}
+    assert len(state["target_ids"]) == (2 if two_key else 1)
+    # Only a workload's key is ever exposed: the one this template's workload uses in the
+    # incident's environment (and the invoice service's too, in a two-key worker bundle).
+    assert state["target_ids"][0] == state["bindings"][env][TEMPLATE_WORKLOAD[template]]
+    service_ids = {p["principal_id"] for p in state["principals"] if p["kind"] == "service"}
     for target_id in state["target_ids"]:
         target = next(c for c in credentials if c["credential_id"] == target_id)
-        assert target["env"] == env
+        assert target["env"] == env and target["principal_id"] in service_ids
         # Its twin in the other environment is the decoy: same owner and name, another key.
         twin = [c for c in credentials if c["principal_id"] == target["principal_id"]
                 and c["name"] == target["name"] and c["env"] != env]
         assert len(twin) == 1 and twin[0]["secret"] != target["secret"]
     for binding_env, services in state["bindings"].items():
-        assert set(services) == {"checkout", "invoice", "catalog", "export"}
+        assert set(services) == set(WORKLOADS)
         assert all(next(c for c in credentials if c["credential_id"] == cid)["env"] == binding_env
                    for cid in services.values())
     maintenance = next(c for c in credentials if c["credential_id"] == state["maintenance"]["credential_id"])
@@ -48,7 +54,7 @@ def test_production_world_keeps_its_single_environment_ids():
     # Production labels are unchanged, so a seed's production key IDs do not depend on test keys.
     prod = [c["credential_id"] for c in make_scenario(b"p" * 32)["credentials"] if c["env"] == "prod"]
     test = [c["credential_id"] for c in make_scenario(b"p" * 32, env="test")["credentials"] if c["env"] == "prod"]
-    assert prod[:21] == test[:21]
+    assert prod[:25] == test[:25]
 
 
 def test_environment_draw_is_seeded_and_about_a_third_test():
@@ -83,25 +89,6 @@ def test_each_key_calls_its_own_environment_gateway():
     assert controller.edge_for("nw_test_" + "a" * 32) == "http://edge-01:8080"
 
 
-@pytest.mark.parametrize("env", ENVS)
-def test_release_trace_job_runs_in_the_incident_namespace(tmp_path, monkeypatch, env):
-    controller = object.__new__(Controller)
-    controller.state = make_scenario(b"j" * 32, "release_trace", True, env)
-    controller.kubeconfig = "/tmp/test-kubeconfig"
-    commands, applied = [], []
-
-    def fake_run(command, **kwargs):
-        commands.append(command)
-        if kwargs.get("input"):
-            applied.append(json.loads(kwargs["input"]))
-        return type("Result", (), {"stdout": b""})()
-
-    monkeypatch.setattr(controller_module.subprocess, "run", fake_run)
-    controller.create_release_job("trace_abcdef1234", "synthetic trace")
-    assert {item["metadata"]["namespace"] for item in applied} == {env}
-    assert commands[-1][:3] == ["kubectl", "-n", env]
-
-
 @pytest.mark.parametrize("path,line,expected", [
     ("/var/log/pods/prod_export-abc_123/export/0.log",
      '2026-12-15T10:00:00Z stdout F {"stream":"client","env":"test"}', "prod"),
@@ -112,6 +99,7 @@ def test_release_trace_job_runs_in_the_incident_namespace(tmp_path, monkeypatch,
     ("/var/log/nginx/access.log", '{"stream":"gateway-access","env":"test"}', "test"),
     ("/var/log/incident-lab/diagnostics.jsonl", '{"stream":"edge-diagnostics"}', "shared"),
     ("/var/log/incident-lab/diagnostics.jsonl", '{"stream":"edge-diagnostics","env":"staging"}', "shared"),
+    ("/var/log/incident-lab/partner-sync-test.jsonl", '{"stream":"client","service":"partner-sync","env":"test"}', "test"),
 ])
 def test_every_forwarded_event_carries_an_environment(path, line, expected):
     # A pod's namespace decides its environment, whatever the line claims; edge lines keep theirs.

@@ -34,6 +34,10 @@ def main():
     if args.rotate_admin_token:
         credentials["admin_token"] = secrets.token_urlsafe(32)
         write("credentials.json", json.dumps(credentials, indent=2))
+    if "ci_runner" not in credentials:
+        # Forgejo's offline runner registration takes a 40-character hex secret.
+        credentials["ci_runner"] = secrets.token_hex(20)
+        write("credentials.json", json.dumps(credentials, indent=2))
     c = credentials
     # The key service and the production business API use incident_lab; the test business API
     # has its own database, as a test environment would.
@@ -41,6 +45,8 @@ def main():
           "CREATE DATABASE incident_lab OWNER lab_app;\n"
           "CREATE DATABASE incident_lab_test OWNER lab_app;\n")
     write("edge.env", "LAB_ADMIN_TOKEN=" + c["admin_token"] + "\n")
+    # The CI runner on edge-01 and Forgejo on ops-01 share its registration secret.
+    write("ci-runner.env", "CI_RUNNER_SECRET=" + c["ci_runner"] + "\n")
     write("ops.env", "LAB_ADMIN_TOKEN=" + c["admin_token"] + "\n"
           "APP_URL=http://app-01:30080\nAUTH_URL=http://app-01:30081\nEDGE_URL=http://edge-01\n"
           "TEST_APP_URL=http://app-01:30082\nTEST_EDGE_URL=http://edge-01:8080\n"

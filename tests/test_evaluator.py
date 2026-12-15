@@ -107,7 +107,9 @@ def test_service_outages_come_from_the_clients_own_log_lines(tmp_path, monkeypat
 
 def test_a_person_rejected_after_a_key_change_is_an_outage(tmp_path):
     controller = bare_controller(tmp_path, make_scenario(b"h" * 32))
-    target = controller.key(controller.state["target_ids"][0])
+    humans = {p["principal_id"] for p in controller.state["principals"] if p["kind"] == "human"}
+    target = next(c for c in controller.state["credentials"] if c["principal_id"] in humans
+                  and c["env"] == "prod" and not c.get("expires_at") and c.get("state", "active") == "active")
     controller.observe_person(target, 401)
     assert "clients" not in controller.state  # No learner action yet: nothing to attribute.
     controller.note_learner_action()
@@ -121,7 +123,8 @@ def test_a_person_rejected_after_a_key_change_is_an_outage(tmp_path):
     assert record["down_since"] is None and len(record["spans"]) == 1
 
 
-def fake_world(controller, events, rows):
+def fake_world(controller, events, rows, daemon_files=None):
+    """The key service's roster and audit, and the daemon's files on edge-01 by key hash."""
     calls = []
 
     def fake_call(base, path, **kwargs):
@@ -131,6 +134,9 @@ def fake_world(controller, events, rows):
             return 200, {"keys": list(rows.values())}, {}
         if path == "/v1/events?actor_kind=learner":
             return 200, {"events": events}, {}
+        if path.startswith("/internal/bindings/partner-sync/"):
+            held = (daemon_files or {}).get(path.rsplit("/", 1)[1])
+            return (200, {"key_sha256": held}, {}) if held else (404, {"error": "no_key"}, {})
         raise AssertionError(path)
     return calls, fake_call
 
@@ -160,6 +166,7 @@ def evaluating_controller(tmp_path, monkeypatch):
     controller = bare_controller(tmp_path, make_scenario(b"e" * 32, "support_export"))
     controller.state["phase"] = "incident"
     controller.auth_url = "http://auth.invalid"
+    controller.diagnostics_url = "http://edge.invalid:8090"
     controller.admin_token = "private-test-token"
     controller.kubeconfig = None
     controller.log_url = None
@@ -177,10 +184,16 @@ def test_resolved_needs_the_old_key_rejected_and_the_replacement_in_use(tmp_path
     rows = roster(controller, **{target_id: {"state": "revoked",
                                              "revoked_at": (now - timedelta(seconds=20)).isoformat()},
                                  replacement["credential_id"]: replacement})
-    calls, fake = fake_world(controller, [event(target_id, "key_rolled", 40), event(target_id, "key_revoked", 20)], rows)
+    # The daemon's environment file on edge-01 still holds the old key.
+    files = {"prod": rows[target_id]["key_hash"]}
+    calls, fake = fake_world(controller, [event(target_id, "key_rolled", 40), event(target_id, "key_revoked", 20)],
+                             rows, files)
     monkeypatch.setattr("lab.controller.call", fake)
     result = controller.evaluate()
-    assert not result["passed"] and "a replacement is not yet in use by its owner" in result["facts"]
+    assert not result["passed"] and "a replacement is not yet in use by its service" in result["facts"]
+    # The replacement in the file is not enough until the restarted daemon uses it.
+    files["prod"] = replacement["key_hash"]
+    assert not controller.evaluate()["passed"]
     rows[replacement["credential_id"]]["last_used_at"] = (now - timedelta(seconds=5)).isoformat()
     assert controller.evaluate()["passed"] and controller.state["phase"] == "incident"
     controller.evaluate()
@@ -197,7 +210,8 @@ def test_an_expired_grace_period_counts_as_rejected(tmp_path, monkeypatch):
                        key_hash="b" * 64, last_used_at=(now - timedelta(seconds=2)).isoformat())
     rows = roster(controller, **{target_id: {"expires_at": (now - timedelta(seconds=10)).isoformat()},
                                  replacement["credential_id"]: replacement})
-    monkeypatch.setattr("lab.controller.call", fake_world(controller, [event(target_id, "key_rolled", 70)], rows)[1])
+    monkeypatch.setattr("lab.controller.call", fake_world(controller, [event(target_id, "key_rolled", 70)], rows,
+                                                          {"prod": replacement["key_hash"]})[1])
     assert controller.evaluate()["passed"]
 
 
@@ -269,3 +283,105 @@ def test_rolling_the_targets_twin_fails_on_the_real_stack(tmp_path, monkeypatch,
     finally:
         for server in servers:
             server.shutdown()
+
+
+class StubCI:
+    """Pipeline runs and their logs, set by the test."""
+
+    def __init__(self):
+        self.made = []
+
+    def add(self, env, status, started, text="Reconciled against the price list (HTTP 200).", attempts=1):
+        number = len(self.made) + 1
+        self.made.append({"id": 500 + number, "number": number, "env": env, "status": status,
+                          "event": "schedule", "by": "forgejo-actions", "started": started.isoformat(),
+                          "stopped": (started + timedelta(seconds=1)).isoformat(), "text": text,
+                          "attempts": attempts})
+        return number
+
+    def runs(self, env=None, limit=50):
+        return [r for r in reversed(self.made) if env in (None, r["env"])]
+
+    def log(self, number, attempt=None, anonymous=False):
+        return "path", self.made[number - 1]["text"]
+
+    def latest_attempt(self, number):
+        return self.made[number - 1]["attempts"]
+
+
+REJECTED = "The API rejected the key (HTTP 401)."
+
+
+def pipeline_controller(tmp_path, env="prod"):
+    controller = evaluating_controller(tmp_path, None)
+    controller.state = make_scenario(b"c" * 32, "release_trace", env=env)
+    controller.state.update(phase="incident", stable_since=None, completed_at=None)
+    controller.ci = StubCI()
+    return controller
+
+
+def test_a_pipeline_uses_its_replacement_after_a_successful_run(tmp_path, monkeypatch):
+    controller = pipeline_controller(tmp_path)
+    ci = controller.ci
+    target_id = controller.state["target_ids"][0]
+    now = datetime.now(timezone.utc)
+    revoked = now - timedelta(seconds=30)
+    replacement = dict(roster(controller)[target_id], credential_id="cred_" + "c" * 16, replaces_id=target_id,
+                       key_hash="c" * 64, last_used_at=(now - timedelta(seconds=50)).isoformat())
+    rows = roster(controller, **{target_id: {"state": "revoked", "revoked_at": revoked.isoformat()},
+                                 replacement["credential_id"]: replacement})
+    monkeypatch.setattr("lab.controller.call", fake_world(
+        controller, [event(target_id, "key_rolled", 60), event(target_id, "key_revoked", 30)], rows)[1])
+    # A run before the old key stopped working proves nothing about the secret.
+    ci.add("prod", "success", now - timedelta(seconds=50))
+    result = controller.evaluate()
+    assert not result["passed"] and "a replacement is not yet in use by its pipeline" in result["facts"]
+    # The other environment's run is not this pipeline's.
+    ci.add("test", "success", now - timedelta(seconds=10))
+    rows[replacement["credential_id"]]["last_used_at"] = (now - timedelta(seconds=9)).isoformat()
+    assert not controller.evaluate()["passed"]
+    ci.add("prod", "success", now - timedelta(seconds=5))
+    rows[replacement["credential_id"]]["last_used_at"] = (now - timedelta(seconds=4)).isoformat()
+    assert controller.evaluate()["passed"]
+
+
+@pytest.mark.parametrize("env,allowed", [("prod", 0), ("test", 1)])
+def test_failed_pipeline_runs_after_a_key_change_have_an_allowance(tmp_path, monkeypatch, env, allowed):
+    controller = pipeline_controller(tmp_path, env)
+    ci = controller.ci
+    target_id = controller.state["target_ids"][0]
+    rows = roster(controller)
+    monkeypatch.setattr("lab.controller.call", fake_world(
+        controller, [event(target_id, "key_rolled", 120)], rows)[1])
+    now = datetime.now(timezone.utc)
+    ci.add(env, "failure", now - timedelta(seconds=150), REJECTED)  # Before the learner acted.
+    ci.add(env, "failure", now - timedelta(seconds=90), "The API call failed (HTTP 503).")  # Not the key.
+    assert controller.evaluate()["passed"] is False and controller.state["phase"] == "incident"
+    for _ in range(allowed):
+        ci.add(env, "failure", now - timedelta(seconds=60), REJECTED)
+        controller.evaluate()
+        assert controller.state["phase"] == "incident"
+    ci.add(env, "failure", now - timedelta(seconds=30), REJECTED)
+    controller.evaluate()
+    assert controller.state["phase"] == "failed"
+    detail = controller.state["outcome"]["detail"]
+    assert controller.state["outcome"]["reason"] == "outage"
+    assert detail["client"] == "billing-reconcile pipeline" and detail["env"] == env
+    assert detail["failed_runs"] == allowed + 1
+    disruption = controller.public_status()["debrief"]["disruption"]
+    assert disruption == [{"client": "billing-reconcile pipeline", "env": env, "failed_runs": allowed + 1,
+                           "runs": detail["runs"]}]
+
+
+def test_the_debrief_warns_when_the_leaking_run_was_run_again(tmp_path, monkeypatch):
+    controller = pipeline_controller(tmp_path)
+    ci = controller.ci
+    now = datetime.now(timezone.utc)
+    number = ci.add("prod", "success", now - timedelta(seconds=300), "API key fingerprint: bndf...")
+    controller.state["leak"] = {"kind": "ci_run", "env": "prod", "run": number}
+    controller.state["learner_acted_at"] = (now - timedelta(seconds=100)).isoformat()
+    monkeypatch.setattr("lab.controller.call", fake_world(controller, [], roster(controller))[1])
+    assert controller.describe_leak()["rerun_printed_key"] is False
+    # Re-running the debug run after the key changed prints the new key in the same place.
+    ci.made[0].update(started=(now - timedelta(seconds=20)).isoformat(), attempts=2)
+    assert controller.describe_leak()["rerun_printed_key"] is True

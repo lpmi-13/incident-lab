@@ -4,6 +4,10 @@ import {CopyField} from '../components/CopyField'
 const HASH = `printf '%s' "$KEY" | sha256sum`
 const PATCH = `kubectl -n ENV patch secret SERVICE-key -p '{"stringData":{"api_key":"NEW_KEY"}}'`
 const RESTART = 'kubectl -n ENV rollout restart deployment/SERVICE'
+const UNIT_FILE = 'systemctl cat SERVICE@ENV'
+const EDIT = 'sudoedit FILE'
+const UNIT_RESTART = 'sudo systemctl restart SERVICE@ENV'
+const JOURNAL = 'journalctl -u SERVICE@ENV -n 20 --no-pager'
 
 export function Rules({rules}: {rules: string[]}) {
     return (
@@ -18,7 +22,7 @@ export function Rules({rules}: {rules: string[]}) {
 }
 
 /** The same three steps for every incident: a guide to the work, not a tracker of it. */
-export function Guide({instruction, logsHref}: {instruction: string; logsHref: string | null}) {
+export function Guide({instruction, logsHref, ciUrl}: {instruction: string; logsHref: string | null; ciUrl: string | null}) {
     return (
         <section className="guide" aria-labelledby="guide-title">
             <h2 id="guide-title">Working the incident</h2>
@@ -42,7 +46,8 @@ export function Guide({instruction, logsHref}: {instruction: string; logsHref: s
                     <p className="guide-aim">Find the exposed key.</p>
                     <p>
                         The gateway line shows only the key's environment prefix and last four characters, and which
-                        environment the request came through. Find where the full key leaked, then hash it in the{' '}
+                        environment the request came through. Find where the full key leaked, and note whether that
+                        copy is still there for others to read: a leak can outlast the fix. Then hash the key in the{' '}
                         <span className="nowrap">edge-01</span> terminal:
                     </p>
                     <CopyField value={HASH} label="Command to hash a key"/>
@@ -56,12 +61,37 @@ export function Guide({instruction, logsHref}: {instruction: string; logsHref: s
                     <p className="guide-aim">Replace the key without cutting off the client that uses it.</p>
                     <p>
                         Roll the key in the console and choose when the old key stops working. The new key is shown
-                        once. A person's new key reaches them at once. A service reads its key from a Kubernetes Secret,
-                        so patch it and restart the service from the <span className="nowrap">edge-01</span> terminal, with <code>ENV</code> as{' '}
-                        <code>prod</code> or <code>test</code>:
+                        once. Then give it to whatever uses the old key, the way that workload reads it. In the
+                        commands, <code>ENV</code> is <code>prod</code> or <code>test</code>.
                     </p>
-                    <CopyField value={PATCH} label="Command to give a service its new key"/>
-                    <CopyField value={RESTART} label="Command to restart a service"/>
+                    <dl className="workloads">
+                        <dt>A Kubernetes service</dt>
+                        <dd>
+                            <p>Reads its key from a Secret. Patch the Secret, then restart the Deployment:</p>
+                            <CopyField value={PATCH} label="Command to give a Kubernetes service its new key"/>
+                            <CopyField value={RESTART} label="Command to restart a Kubernetes service"/>
+                        </dd>
+                        <dt>A service on <span className="nowrap">edge-01</span></dt>
+                        <dd>
+                            <p>
+                                Runs under systemd and reads its key from an environment file when it starts. The unit
+                                names the file. Edit it, restart the service and check its journal:
+                            </p>
+                            <CopyField value={UNIT_FILE} label="Command to show a service's unit"/>
+                            <CopyField value={EDIT} label="Command to edit a file as root"/>
+                            <CopyField value={UNIT_RESTART} label="Command to restart a service on edge-01"/>
+                            <CopyField value={JOURNAL} label="Command to read a service's journal"/>
+                        </dd>
+                        <dt>A CI pipeline</dt>
+                        <dd>
+                            <p>
+                                Reads its key from a repository secret when each run starts. In{' '}
+                                {ciUrl ? <a href={ciUrl} target="_blank" rel="noopener">CI</a> : 'CI'}, open the
+                                repository's settings, then Actions, then Secrets, and edit the secret. Re-run a
+                                scheduled run, or wait for the next one: they start every minute.
+                            </p>
+                        </dd>
+                    </dl>
                     <p>
                         When the console shows the new key in use, revoke the old key. The Room checks the result on
                         its own.

@@ -301,6 +301,28 @@
     font-size: 12px;
 }
 
+/* The three ways a workload reads its key: each a labelled group under Remediate. */
+.guide dl.workloads {
+    margin: 12px 0;
+}
+
+.guide .workloads dt {
+    margin-top: 14px;
+    color: var(--text-bright);
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.guide .workloads dd {
+    margin: 0;
+    padding-left: 12px;
+    border-left: 1px solid var(--border-faint);
+}
+
+.guide .workloads dd p {
+    margin: 6px 0;
+}
+
 code {
     padding: 1px 5px;
     border-radius: 3px;

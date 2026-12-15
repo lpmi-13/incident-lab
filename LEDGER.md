@@ -224,6 +224,43 @@ This file is the local handoff record. Update it immediately after each discrete
 - When phase 6 settles the scenarios, each one keeps a distinct avenue.
 - **Check:** `make check` (vitest 16, including one test per avenue), the PostgreSQL-backed suite (`92 passed`, with a test that the three scenarios use three different avenues and the incident test checking each report for every template and environment), `make images` and `e2e/local_stack.py --env prod` passed. Screenshots of all three reports in headless Chromium showed no errors.
 
+### 2026-12-15 — Redesign phase 6: three remediation paths (local)
+
+- **Scenarios** (see the settled table in the redesign plan). Each now exposes a different kind of workload's key, and only service keys are exposed:
+  - **Support export** exposes the `partner-sync` daemon's key on `edge-01`. The leak is a diagnostic capture of one of its requests (`GET /v1/catalog`, `User-Agent: partner-sync/2.4`).
+  - **Worker bundle** exposes the export service's Kubernetes key, plus the invoice service's in two-key runs. This is the only two-key scenario now.
+  - **Release trace** exposes the `billing-reconcile` pipeline's repository secret. A colleague dispatches the workflow with `debug: true`; its "Check credentials" step prints the key base64-encoded, which `***` masking misses. The simulated attacker downloads the run's log anonymously, and the controller posts a `ci-access` `run_log_downloaded` event to the index with the attacker's source label. The old k3s release-trace Job, and the reset's Job cleanup, are gone.
+  - Each environment's world now has 25 usable keys: the daemon and the pipeline are service principals with a primary and a standby key per environment.
+- **Daemon on `edge-01`** (`lab/sync_daemon.py` → `/usr/local/bin/partner-sync`):
+  - Units `partner-sync@prod` and `partner-sync@test` run as user `partner-sync` with `EnvironmentFile=/etc/partner-sync/%i.env` (root-only).
+  - JSON client lines go to `/var/log/incident-lab/partner-sync-%i.jsonl`, which the forwarder ships; status lines go to the journal. The daemon never prints its key.
+  - The diagnostics service is also the edge agent. `PUT /internal/bindings/partner-sync` (admin token) writes both files atomically at 0600 and restarts the units. `GET …/ENV` returns only the bound key's SHA-256.
+- **CI** (`lab/ci.py`):
+  - **Server:** Forgejo 15.0.13 on `ops-01`, with SQLite, port 3000. `forgejo-setup` runs as `ExecStartPre=+`: it generates the secret key, internal token and OAuth2 JWT secret, migrates, creates `lab-admin` and registers the runner.
+  - **Runner:** forgejo-runner 13.3.0 on `edge-01`, user `ci-runner`, label `edge:host`, offline registration with a 40-hex secret that `tools/prepare.py` generates into `.build/ci-runner.env`. Both binaries are checksum-pinned in the Dockerfile and decompressed with Python's `lzma`, because the base image has no `xz`.
+  - **nginx:** the Room's nginx serves `/ci/` and always sets `X-WEBAUTH-USER: oncall`, whatever the browser sends. The controller calls the API on loopback as `lab-admin`.
+  - **Provisioning:** each scenario recreates `platform/billing-jobs` with two every-minute workflows and both secrets, adds the engineer as a collaborator, then dispatches one setup run per environment as them.
+- **Evaluator:**
+  - Each workload's "in use" check matches how it reads its key: the Kubernetes Secret, the daemon's file hash with recent use, or a successful pipeline run that started after the old key's rejection, with the replacement used during it.
+  - CI outage counts only runs whose log says `The API rejected the key (HTTP 401|403)`, deduplicated per attempt: 0 allowed in production, 1 in test.
+  - The debrief gains `leak`. For the pipeline it also reports `rerun_printed_key` when the debug run was re-run after the learner's first change.
+- **Room:**
+  - The Isolate step has the leak sentence that every run gets ("note whether that copy is still there for others to read: a leak can outlast the fix").
+  - Remediate lists the three workloads with copyable commands (`systemctl cat`, `sudoedit`, `systemctl restart`, `journalctl` for the daemon) and the CI steps.
+  - The rail links to the CI (`status.ci_url`, new tab) and service health has a `CI server` check.
+  - The debrief has "Where the key leaked", with a link to the run for the pipeline, and pipeline disruption counted in rejected runs.
+  - The base64 step is not in the guide; it is in the pipeline scenario's second hint.
+- **Check:**
+  - The PostgreSQL-backed suite passed (`108 passed`). That includes the new `tests/test_workloads.py` (18: edge agent, daemon, workflow text, the Forgejo client against a fake HTTP server, nginx, `app.ini`, runner and unit files). The incident test runs all three paths in both environments, plus pipeline outage allowance, the re-run warning and daemon resolution.
+  - `make check` passed (vitest 19, including the leak section, pipeline disruption, and the guide and CI link).
+  - `make images` passed. In the built ops image, `forgejo-setup` ran twice cleanly, Forgejo answered as `lab-admin` on loopback, and through nginx the browser is `oncall` even when it sends another user. Redirects stay relative, the secrets page lists both secrets, runner `edge-01` is registered, and Forgejo used 186 MiB RSS.
+  - `e2e/local_stack.py` passed four times: the daemon path in production and in test (edit the file, restart, journal), and the pipeline path in test and in production (decode the key from the public log, edit the secret through the CI's web pages, re-run). Each ended resolved with no disruption, then reset in place.
+  - Screenshots in headless Chromium of the guide (1440 and 390 px) and a pipeline debrief showed no errors.
+- **Fixed on the way:**
+  - Forgejo stopped at start trying to write `JWT_SECRET` into the read-only `app.ini`, so setup now generates it.
+  - `render_manifest.py --two-key` now accepts only the worker bundle.
+- **Not checked:** anything live. That covers Forgejo and the runner under systemd on the real VMs, the daemon under real systemd and the forwarder, the CI through the iximiuz tab proxy (`/ci/` links, the cookie, the CSRF check on the secret form, the new-tab link), ops-01's memory with Forgejo next to VictoriaLogs, and `tools/live_console_probe.py`'s daemon and pipeline paths.
+
 ## Live validation history
 
 Task 4B substrate and Task 5B live scenario checks are complete; dated results follow.
@@ -511,7 +548,7 @@ Goal: keep the loop of investigating a user report, isolating an anomaly and rem
   - Per-request auth verification logs stay out of the shared index; key lifecycle events appear in the console's audit tab.
   - Owners hold several active keys in the same environment, so only the hash picks the record.
   - Learners get the full value from the leaked artifact or from the workload's Secret (`kubectl get secret`), then hash it (`printf '%s' "$KEY" | sha256sum`). The Room may hint at this.
-- **Scenarios.** There are three: one in test and two in production, so about 33% of runs are in test. Each run has 1 or 2 compromised keys, chosen by the seed.
+- **Scenarios.** There are three, each with its own remediation path (see Settled below). The environment is drawn per run (test about a third of the time). Worker bundle runs have 1 or 2 compromised keys, chosen by the seed.
 - **Remediation.** All key actions happen in the console:
   1. Roll the key with a grace period; the new value is shown once.
   2. Give the client the new key with standard kubectl: `kubectl -n prod patch secret NAME -p '{"stringData":{"api_key":"…"}}'`, then `kubectl rollout restart`.
@@ -545,12 +582,36 @@ Goal: keep the loop of investigating a user report, isolating an anomaly and rem
   - **Text:** sentence-case labels; monospace only for hashes and IDs.
 - **Infinite play stays.** The new-scenario reset must cover every new component: both namespaces, the auth database and console state.
 
-### Still open (ask the user)
+### Settled with the user on 2026-12-15
 
-- Which three scenarios, especially the two in production.
-- Proposed but unconfirmed: every compromised key is in use by a live workload, so every run needs roll-with-grace; human keys appear only as decoys.
-- The grace-period choices and exact feedback mechanics, which the user deferred.
-- The split between 1 and 2 compromised keys (50/50 assumed).
+- **Environment:** keep the random draw per run (test about a third of the time), independent of the scenario. This replaces "one scenario in test and two in production".
+- **Exposed keys:** only non-human credentials are ever exposed; people's keys appear only as decoys. Every run needs roll-with-grace and a consumer update.
+- **Grace and feedback:** keep what phases 3–4 built: grace choices Now, 5, 15 (default) and 60 minutes, or until revoked; the Room's status lists what is still missing, then "Fix holding" during the stable window; no outage allowed in production, under a minute in test.
+- **Key count:** 1 or 2 exposed keys at 50/50 where a scenario allows two.
+- **Reports:** each scenario reaches the learner through its own avenue (ticket, internal channel message, manager email); built on 2026-12-15.
+- **Three remediation paths (user's option 2):** a Kubernetes service, a service on a VM, and a CI secret. Each scenario has its own path:
+
+  | Scenario | Report | Exposed credential | Leak | Fix |
+  | --- | --- | --- | --- | --- |
+  | Support export | customer ticket | `partner-sync` daemon on edge-01 (systemd, key in an `EnvironmentFile`) | diagnostic capture of one of its requests | `sudoedit` the env file, `systemctl restart`, check `journalctl` |
+  | Worker bundle | `#data-platform` message | Kubernetes service keys (export, plus invoice in two-key runs) | support bundle | patch the Secret, `rollout restart` |
+  | Release trace | manager email | `billing-reconcile` pipeline's repository secret in Forgejo Actions | a debug run printed the key base64-encoded (past CI masking); its log is public and was downloaded | edit the secret in the CI web UI, re-run or wait for the next scheduled run |
+
+  Release trace has no two-key variant now; only Worker bundle does.
+- **CI host: Forgejo with Forgejo Actions.** Forgejo serves at `/ci/` on the Room's origin and opens in a new browser tab from the Room. nginx signs every visitor in as the on-call user with Forgejo's reverse-proxy authentication. The runner is on edge-01 in host mode, with no Docker. A new scenario deletes and recreates the repository, which also clears its runs.
+- **CI outage rule:** in production, any pipeline run rejected for its key fails the exercise; in test, one such run is allowed and is reported in the debrief.
+- **Leak cleanup:** not part of resolution. The debrief says where each key leaked; for the pipeline that is the run log and the workflow's debug step.
+- **Leak hint (settled after the investigation, as the user asked):** feasible and light. The Investigate step of every run gets one neutral sentence about checking whether the exposed copy is still readable. It is the same in all three scenarios, so it names no action and gives nothing away.
+
+### Forgejo findings (prototype, 2026-12-15)
+
+Tested in a throwaway container from the ops image, with Forgejo 15.0.13 (LTS) and runner 13.3.0 (release checksums verified):
+- Host-mode runner (`labels: ["edge:host"]`): every-minute schedules, `workflow_dispatch` with inputs, and re-runs all work. `***` masks the plain secret, but not its base64 form.
+- A repository is public and anonymous users can download its run logs; that is how the simulated attacker finds the key.
+- Reverse-proxy authentication works for web pages, with trusted proxies limited to loopback. The learner's path works through nginx: edit the write-only secret (`POST …/settings/actions/secrets/ID/edit`), re-run, and the next run uses the new key. A cross-site POST is refused (403).
+- On loopback the controller drives the API as `lab-admin` with the same header, so no API token is baked into a public image. The API cannot delete a run (405), but deleting the repository clears its runs.
+- ROOT_URL is internal (`http://ops-01:8080/ci/`); nginx turns redirects into relative ones. Forgejo's main script reads `appUrl` in only one place.
+- Memory: Forgejo about 185–200 MiB RSS with SQLite, and the runner about 25 MiB. A re-run of the engineer's debug run would print the new key too, so the debrief warns about it.
 
 ### Phases
 
@@ -561,25 +622,24 @@ Each phase needs its own passing check before it counts as done. Phases 1–5 do
 3. **Key console:** roll-with-grace, revoke, hash search and audit. Remove the `keys` CLI. **Built and checked locally 2026-12-15** (see Completed).
 4. **Evaluator:** the resolved and failed rules plus outage timing. Remove the evidence form and gate. **Built and checked locally 2026-12-15** (see Completed).
 5. **Room:** rebuild it on the floci kit. **Built and checked locally 2026-12-15** (see Completed).
-6. **Scenarios and probes:** the three scenarios once settled, the reset extended, `tools/live_e2e.py` and `tools/live_new_scenario_probe.py` rewritten, then a live run.
+6. **Scenarios and probes:** the three scenarios, the reset extended, `tools/live_console_probe.py` and `tools/live_new_scenario_probe.py` rewritten, then a live run. **Built and checked locally 2026-12-15** (see Completed); the live run needs a publish.
 
 ## Queue
 
-1. **Live check of phases 2–5 (v8).** With the user's approval, publish with `bash playground/publish.sh`, then on a fresh run, from edge-01 as root (copy the probes with `labctl cp`):
-   - **Boot:** `labctl playground start` returns, and the first scenario (prod Support export) is ready with `logs_ready`.
+1. **Live check of phases 2–6 (v8).** With the user's approval, publish with `bash playground/publish.sh`, then on a fresh run, from edge-01 as root (copy the probes with `labctl cp`):
+   - **Boot:** `labctl playground start` returns, and the first scenario (prod Support export) is ready with `logs_ready`. The preflight's `ci` check is green (ops-01 has no SSH). On edge-01, `forgejo-runner` and `partner-sync@{prod,test}` are active, and both setup runs succeeded.
    - **Pods:** `kubectl get pods -A -o wide` shows `auth-api` ×2 in `platform`, `platform-api` ×2 plus four clients in `prod`, and `platform-api` ×1 plus four clients in `test`, all with 0 restarts. Test clients log `"outcome": "success"`.
    - **Gateway and index:** `access.log` has both `"env":"prod"` and `"env":"test"` lines, with `nw_test_` hints only on test lines among `VALID` results, and some `WRONG_ENVIRONMENT`. In VictoriaLogs, `env:test` filters work, `stream:platform-audit env:test` events exist, and the key service's events have `env:shared`.
-   - **Learner path:** `tools/live_console_probe.py --static` on the first scenario, then alternate `tools/live_new_scenario_probe.py` and `tools/live_console_probe.py` until all three templates have resolved and at least one scenario was in test. Each resolve must end `resolved` with no disruption; this is the first live run of the console, service-key patching with kubectl, and the new evaluator.
-   - **Failure outcomes:** after a new scenario each, `--mode wrong-key` once, and `--mode outage` once in production and once in test (repeat new scenarios until one lands in test). This is the first live check of the outage watch on real client lines.
-   - **Browser:** forward the Room (`labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`) and check the Room and the console in a headless browser: each of the three reports (ticket, channel message, email), the log link, the console's hash search, and a debrief.
-   - **Memory and resets:** `free -m` on edge-01, app-01, app-02 and data-01, and `kubectl top pods -A`; compare with v7 (edge-01 264/973, app-01 822/1979, app-02 488/1475, data-01 231/973 MiB). Record each reset's provisioning time, which now covers eleven Deployments.
-2. **Redesign phase 6** (see Redesign plan). Settle the open questions with the user first. Phase 2's memory budget: after v7's resets, app-01 had 1157 MiB available, app-02 987, edge-01 708 and data-01 741.
-3. **Optional:** a blind usability study and 35–45-minute open-browser-terminal observation. These are separate from the automated acceptance check.
+   - **Learner path:** `tools/live_console_probe.py --static` on the first scenario, then alternate `tools/live_new_scenario_probe.py` and `tools/live_console_probe.py` until all three templates have resolved and at least one scenario was in test. Each resolve must end `resolved` with no disruption; this is the first live run of the console, the new evaluator, and all three paths (kubectl, the daemon's file and restart, the CI secret and re-run).
+   - **Failure outcomes:** after a new scenario each, `--mode wrong-key` once, and `--mode outage` once in production and once in test (repeat new scenarios until one lands in test), with at least one outage on the pipeline. This is the first live check of the outage watch on real client lines and of the rejected-run count.
+   - **Browser:** forward the Room (`labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`) and check the Room and the console in a headless browser: each of the three reports (ticket, channel message, email), the log link, the console's hash search, and a debrief. Through the iximiuz Room tab as well: the CI link opens `/ci/platform/billing-jobs` in a new tab, signed in as on-call. Pages and redirects stay under `/ci/`, the run log is readable, and editing a secret in the form works (Forgejo's same-site check must accept the proxied origin).
+   - **Memory and resets:** `free -m` on edge-01, app-01, app-02 and data-01, and `kubectl top pods -A`; compare with v7 (edge-01 264/973, app-01 822/1979, app-02 488/1475, data-01 231/973 MiB). Forgejo adds about 190 MiB on ops-01 (2560 MiB) and the runner about 25 MiB on edge-01, plus each run's job. ops-01's memory cannot be read directly (no SSH), so watch for its symptoms instead: the Room's `CI server` and `Log indexing` checks stay green across every reset, and VictoriaLogs answers queries throughout. Record each reset's provisioning time, which now covers eleven Deployments and the CI repository.
+2. **Optional:** a blind usability study and 35–45-minute open-browser-terminal observation. These are separate from the automated acceptance check.
 
 ## Handoff rules
 
 - Read the plan and this ledger first.
-- Keep the controller seed, master copy of initial raw keys, and answer map only on `ops-01` at runtime. Distribute initial raw values only to their service binding or the selected leak artifact/Job trace. The new human replacement value is shown to the learner by the Room or CLI. Ordinary logs never contain raw keys; the gateway log shows only a redacted `key_hint`, and roster responses contain IDs and SHA-256 hashes.
+- Keep the controller seed, master copy of initial raw keys, and answer map only on `ops-01` at runtime. Distribute initial raw values only to their service binding (a Kubernetes Secret, the daemon's environment file, or the CI repository secret) or the selected leak (a diagnostics artifact, or the base64 line in the debug run's log). The new human replacement value is shown to the learner by the Room or CLI. Ordinary logs never contain raw keys; the gateway log shows only a redacted `key_hint`, and roster responses contain IDs and SHA-256 hashes.
 - Do not mark a live playground test or blind run complete until it has actually happened.
 - The user's interaction rules for learners:
   - no free-text forms or string parsing in the Room;
@@ -589,9 +649,9 @@ Each phase needs its own passing check before it counts as done. Phases 1–5 do
 
 ## Next actions
 
-1. Ask the user to publish phases 2–5 (v8), then run queue item 1. Ask before each publish: `playground/publish.sh` pushes public images and updates the playground.
-2. Before phase 6, settle the open scenario questions with the user.
+1. Ask the user to publish phases 2–6 (v8), then run queue item 1. Ask before each publish: `playground/publish.sh` pushes public images and updates the playground. The ops and edge images now download Forgejo and its runner at build time (checksums pinned).
+2. Forgejo through the iximiuz tab proxy is the largest unknown. If the proxied origin breaks the same-site check on the secret form, or redirects leave `/ci/`, the fallback is a second Room tab for the CI rather than the in-Room link.
 3. To drive a live Room from a local browser, forward it through edge-01: `labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`.
-4. `tools/live_console_probe.py` has not run live yet. Its service path (`kubectl patch --patch-file /dev/stdin`, `rollout restart`, waiting for the replacement's first use) and its outage modes have no local equivalent, because the local stack has no k3s clients.
+4. `tools/live_console_probe.py` has not run live yet. Its Kubernetes path (`kubectl patch --patch-file /dev/stdin`, `rollout restart`, waiting for the replacement's first use) and its outage modes have no local equivalent, because the local stack has no k3s clients. Its daemon and pipeline paths match what `e2e/local_stack.py` does locally, but under real systemd and journald.
 5. The local stack runs VictoriaLogs for the log browser, but its controller has no `LOG_URL`, so index readiness and the outage watch are not exercised there. The outage query was checked separately against the VictoriaLogs binary from the ops image (phase 4 entry).
 6. Run a human usability or long browser-session check only on request. Record the participant's first queries, exact-key choice, completion time and browser terminal behavior. Do not describe that as complete until observed.

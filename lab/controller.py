@@ -22,6 +22,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from lab import ci as ci_module
+
 
 def utcnow():
     return datetime.now(timezone.utc)
@@ -141,12 +143,21 @@ def make_scenario(seed: bytes, template="support_export", two_key=False, env="pr
             candidates = [add_key(f"service{i}key{j}", pid, service + (" primary" if j == 0 else " standby"),
                                   scopes, key_env_name) for j in range(2)]
             bindings[key_env_name][service] = candidates[bound]
-    in_env = [c for c in credentials if c["env"] == env]
-    # Each template fixes a causal path; seed-derived IDs, names and environment vary.
+    # The daemon on edge-01 and the CI pipeline: each reads the catalog, and each holds a primary
+    # and a standby key in both environments, one of them in use.
+    for workload, display_name in ((DAEMON, DAEMON + " daemon"), (PIPELINE, PIPELINE + " pipeline")):
+        pid = f"svc_{workload}_{hashlib.sha256(seed + workload.encode()).hexdigest()[:6]}"
+        principals.append({"principal_id": pid, "display_name": display_name, "kind": "service",
+                           "tenant_id": rng.choice(tenants)["tenant_id"]})
+        bound = rng.randrange(2)
+        for key_env_name in ENVS:
+            candidates = [add_key(f"{workload}key{j}", pid, workload + (" primary" if j == 0 else " standby"),
+                                  ["catalog:read"], key_env_name) for j in range(2)]
+            bindings[key_env_name][workload] = candidates[bound]
+    # Each template fixes a causal path and the kind of workload whose key leaks; seed-derived
+    # IDs, names and environment vary. Only the worker bundle can expose two keys.
     if template == "support_export":
-        candidate_user = rng.choice([principals[0]["principal_id"], principals[1]["principal_id"]])
-        target_ids = [rng.choice([c["credential_id"] for c in in_env
-                                  if c["principal_id"] == candidate_user and c["name"].endswith((" 2", " 3"))])]
+        target_ids = [bindings[env][DAEMON]]
         privilege_scopes = ["exports:write"]
         operation = "export"
     elif template == "worker_bundle":
@@ -157,15 +168,9 @@ def make_scenario(seed: bytes, template="support_export", two_key=False, env="pr
             target_ids.append(bindings[env]["invoice"])
             privilege_scopes.append("credits:write")
     else:
-        credit_human = rng.choice([c for c in in_env if c["principal_id"] in
-                                   (principals[2]["principal_id"], principals[3]["principal_id"])
-                                   and "credits:write" in c["scopes"]])
-        target_ids = [credit_human["credential_id"]]
+        target_ids = [bindings[env][PIPELINE]]
         privilege_scopes = ["credits:write"]
         operation = "credit"
-        if two_key:
-            target_ids.append(bindings[env]["export"])
-            privilege_scopes.append("exports:write")
     # The retired samples live in the incident's environment, beside the leaked keys.
     add_key("expired", principals[0]["principal_id"], "old diagnostic", ["catalog:read"], env,
             expires_at=(utcnow() - timedelta(days=1)).isoformat())
@@ -188,10 +193,20 @@ def make_scenario(seed: bytes, template="support_export", two_key=False, env="pr
 
 
 TEMPLATES = ("support_export", "worker_bundle", "release_trace")
-TWO_KEY_TEMPLATES = ("worker_bundle", "release_trace")
+TWO_KEY_TEMPLATES = ("worker_bundle",)
+# Kubernetes Deployments, each with its key in a Secret.
 SERVICES = ("checkout", "invoice", "catalog", "export")
+# A service on edge-01, run by systemd with its key in an environment file, one unit per environment.
+DAEMON = "partner-sync"
+# A CI pipeline in Forgejo with its key in a repository secret, one workflow per environment.
+PIPELINE = "billing-reconcile"
+# Where each workload keeps its key, which decides how a new key reaches it.
+WORKLOADS = {**{service: "kubernetes" for service in SERVICES}, DAEMON: "systemd", PIPELINE: "ci"}
+# Each scenario exposes the key of one kind of workload.
+TEMPLATE_WORKLOAD = {"support_export": DAEMON, "worker_bundle": "export", "release_trace": PIPELINE}
+# How recently a healthy workload's key was used. The pipeline runs once a minute.
+FRESH_SECONDS = {"kubernetes": 20, "systemd": 20, "ci": 90}
 # Every Kubernetes object a scenario creates carries this label so a reset can remove it.
-SCENARIO_LABEL = "incident-lab/scenario-artifact"
 # Restarted on reset so `kubectl logs` starts clean and clients load their new bindings at once.
 RESTART_ON_RESET = {PLATFORM_NAMESPACE: ("auth-api",),
                     **{env: ("platform-api", *SERVICES) for env in ENVS}}
@@ -204,6 +219,8 @@ CREDENTIAL_ID = r"cred_[a-f0-9]{16}"
 # Seconds a client may be offline because of the learner's key changes: none in production, and
 # under a minute in test, where the disruption is still reported in the debrief.
 OUTAGE_ALLOWANCE = {"prod": 0, "test": 60}
+# Pipeline runs that may fail because of the learner's key changes: none in production, one in test.
+FAILED_RUN_ALLOWANCE = {"prod": 0, "test": 1}
 # How the problem is first reported differs by scenario: a customer's support ticket, an
 # engineer's message in an internal channel, or a manager's email. No report names the
 # environment: finding it is part of the work. Reporters are never principals, so a name in a
@@ -232,7 +249,7 @@ NOTICES = {
                 "happen again?\n\nThanks,\n{first}"},
 }
 RULES = ["Change only keys that were exposed. Rolling or revoking any other key, in either environment, ends the exercise as failed.",
-         "Keep clients working. A production client rejected before it uses its new key fails the exercise; in test, a disruption under a minute is allowed."]
+         "Keep clients working. In production, a service or pipeline rejected before it uses its new key fails the exercise. In test, a service may be disrupted for under a minute and a pipeline may fail one run."]
 
 
 def iso(value):
@@ -277,12 +294,17 @@ def choose_env(seed: bytes) -> str:
 
 
 class Controller:
+    # Defaults for the optional workloads: none runs unless the constructor says so.
+    kubeconfig = None
+    ci = None
+    daemons = False
+
     def __init__(self, *, app_url, auth_url, edge_url, diagnostics_url, admin_token, state_path,
                  baseline_seconds=0, retry_seconds=30, stable_seconds=15, log_url=None,
                  kubeconfig=None, template="support_export", two_key=False, seed=None,
                  log_storage=None, log_service="victoria-logs", manifest_dir=None,
                  log_flush_seconds=3, provision_retry_seconds=5, test_app_url=None,
-                 test_edge_url=None, env="prod"):
+                 test_edge_url=None, env="prod", ci=None, daemons=False):
         # app_url is the production business API and edge_url the production gateway listener;
         # the test_ pair is the test environment's. auth_url is the key service both share.
         self.app_url, self.auth_url = app_url, auth_url
@@ -295,6 +317,10 @@ class Controller:
         self.log_storage = log_storage
         self.log_service = log_service
         self.manifest_dir = manifest_dir
+        # The CI (a lab.ci.Forgejo, or a stand-in) and whether edge-01 runs the daemon's units.
+        # Without them, their workloads are neither installed nor expected to be healthy.
+        self.ci = ci
+        self.daemons = daemons
         self.log_flush_seconds = log_flush_seconds
         self.provision_retry_seconds = provision_retry_seconds
         self.state_path = Path(state_path)
@@ -336,10 +362,22 @@ class Controller:
         """The gateway listener for a key's environment, the way its owner would call it."""
         return self.edge_urls[key_env(secret)]
 
-    def bound(self):
-        """(environment, service, key ID) for every client binding in both environments."""
+    def bound(self, kinds=None):
+        """(environment, workload, key ID) for every client binding in both environments,
+        optionally only for some kinds of workload."""
         return [(env, service, cid) for env, services in self.state["bindings"].items()
-                for service, cid in services.items()]
+                for service, cid in services.items()
+                if kinds is None or WORKLOADS.get(service) in kinds]
+
+    def running_kinds(self):
+        """The kinds of workload this controller installs and watches."""
+        return {kind for kind, on in (("kubernetes", bool(self.kubeconfig)),
+                                      ("systemd", self.daemons), ("ci", bool(self.ci))) if on}
+
+    def tenant_of(self, credential_id):
+        key = self.key(credential_id)
+        return next(p["tenant_id"] for p in self.state["principals"]
+                    if p["principal_id"] == key["principal_id"])
 
     def binding_of(self, credential_id):
         return next(((env, service) for env, service, cid in self.bound() if cid == credential_id),
@@ -369,10 +407,9 @@ class Controller:
 
     def bind_services(self, restart=False):
         bindings = []
-        for env, service, cid in self.bound():
+        for env, service, cid in self.bound({"kubernetes"}):
             key = self.key(cid)
-            tenant = next(p["tenant_id"] for p in self.state["principals"]
-                          if p["principal_id"] == key["principal_id"])
+            tenant = self.tenant_of(cid)
             bindings.append({"apiVersion": "v1", "kind": "Secret",
                              "metadata": {"name": service + "-key", "namespace": env},
                              "type": "Opaque",
@@ -390,6 +427,26 @@ class Controller:
                 for name in names:
                     self.kubectl("-n", namespace, "rollout", "status", "deployment/" + name,
                                  "--timeout=90s", timeout=100)
+
+    def bind_daemons(self):
+        """Write the daemon's environment file for each environment on edge-01 and restart it."""
+        data = {env: {"api_key": self.key(cid)["secret"], "tenant_id": self.tenant_of(cid)}
+                for env, _, cid in self.bound({"systemd"})}
+        status, _, _ = call(self.diagnostics_url, "/internal/bindings/" + DAEMON, method="PUT",
+                            token=self.admin_token, data=data)
+        if status != 200:
+            raise RuntimeError(f"daemon binding failed: HTTP {status}")
+
+    def bind_pipeline(self):
+        """Recreate the CI repository with each environment's key as its secret, then run both
+        workflows once so the pipeline's keys are in use before the incident."""
+        keys = {env: self.key(cid)["secret"] for env, _, cid in self.bound({"ci"})}
+        try:
+            self.ci.reset(keys, colleagues=[self.state["engineer"]])
+            for env in keys:
+                self.ci.dispatch(env, ci_module.username(self.state["engineer"]))
+        except (URLError, OSError) as exc:
+            raise RuntimeError("CI unavailable") from exc
 
     def provision(self):
         """Install the saved scenario. Every step is idempotent, so a failure is retried whole."""
@@ -409,6 +466,10 @@ class Controller:
                 raise RuntimeError("business bootstrap failed")
         if self.kubeconfig:
             self.bind_services(restart=reset)
+        if self.daemons:
+            self.bind_daemons()
+        if self.ci:
+            self.bind_pipeline()
         if reset:
             self.wipe_logs()
         self.state["phase"] = "ready"
@@ -420,10 +481,6 @@ class Controller:
                             token=self.admin_token)
         if status != 200:
             raise RuntimeError("artifact cleanup failed")
-        if self.kubeconfig:
-            for env in ENVS:
-                self.kubectl("-n", env, "delete", "job,secret", "-l", SCENARIO_LABEL + "=true",
-                             "--ignore-not-found", "--wait=false")
 
     def restore_workloads(self):
         # Undo learner changes to the platform and client Deployments (deleted, scaled, edited).
@@ -478,40 +535,18 @@ class Controller:
                 self.save()
             return self.public_status()
 
-    def create_release_job(self, artifact_id, content):
-        name = "release-" + artifact_id.split("_", 1)[1]
-        event_id = str(uuid.uuid4())
-        namespace = self.state.get("env", "prod")
-        metadata = {"name": name, "namespace": namespace, "labels": {SCENARIO_LABEL: "true"}}
-        trace_secret = {"apiVersion": "v1", "kind": "Secret", "metadata": metadata,
-                        "type": "Opaque", "stringData": {"trace": content}}
-        script = ("import json,pathlib,datetime; "
-                  "print(json.dumps({'timestamp':datetime.datetime.now(datetime.timezone.utc).isoformat(),"
-                  "'stream':'release-trace','service':'deployment-job','event':'verbose_trace',"
-                  f"'event_id':{event_id!r},'artifact_id':{artifact_id!r},"
-                  "'content':pathlib.Path('/run/trace/trace').read_text()}),flush=True)")
-        job = {"apiVersion": "batch/v1", "kind": "Job", "metadata": metadata,
-               "spec": {"ttlSecondsAfterFinished": 3600,
-                        "template": {"spec": {"restartPolicy": "Never",
-                                              "securityContext": {"runAsNonRoot": True, "runAsUser": 10001},
-                                              "containers": [{"name": "trace", "image": "registry.incident.internal/api:1.0.0",
-                                                              "imagePullPolicy": "Never", "command": ["python", "-c", script],
-                                                              "resources": {"requests": {"cpu": "10m", "memory": "32Mi"},
-                                                                            "limits": {"memory": "96Mi"}},
-                                                              "volumeMounts": [{"name": "trace", "mountPath": "/run/trace",
-                                                                                "readOnly": True}]}],
-                                              "volumes": [{"name": "trace", "secret": {"secretName": name}}]}}}}
-        env = {**os.environ, "KUBECONFIG": self.kubeconfig}
-        try:
-            for resource in (trace_secret, job):
-                subprocess.run(["kubectl", "apply", "-f", "-"], input=json.dumps(resource).encode(),
-                               env=env, capture_output=True, check=True, timeout=15)
-            subprocess.run(["kubectl", "-n", namespace, "wait", "--for=condition=complete",
-                            "job/" + name, "--timeout=60s"], env=env, capture_output=True,
-                           check=True, timeout=65)
-        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError("release trace job unavailable") from exc
-        self.state["evidence"]["trace"] = event_id
+    def post_event(self, event):
+        """Add one event to the log index, as an access log would."""
+        if not self.log_url:
+            return
+        line = json.dumps({"timestamp": utcnow().isoformat(), "_msg": event.get("event", "event"), **event})
+        query = urlencode({"_stream_fields": "stream,host,env", "_time_field": "timestamp",
+                           "_msg_field": "_msg"})
+        request = Request(self.log_url + "/insert/jsonline?" + query, data=line.encode() + b"\n",
+                          method="POST", headers={"Content-Type": "application/stream+json"})
+        with urlopen(request, timeout=5) as response:
+            if response.status not in (200, 204):
+                raise RuntimeError("log ingestion failed")
 
     def log_seen(self, value, field="request_id"):
         if not self.log_url:
@@ -536,8 +571,6 @@ class Controller:
         # Scope grants are key lifecycle events: the key service keeps them in its own audit
         # (key_events) and never ships them to the shared index, so they are not waited on here.
         event_ids = [*context, evidence["action"], evidence["leak"]]
-        if evidence.get("trace"):
-            event_ids.append(evidence["trace"])
         return all(self.log_seen(event_id, "event_id") for event_id in event_ids)
 
     def seed_context(self):
@@ -584,7 +617,9 @@ class Controller:
             journeys.append((ok, request_id))
         checks["customer_journey"] = all(ok for ok, _ in journeys)
         checks["log_ingestion"] = all(self.log_seen(request_id) for _, request_id in journeys)
-        if self.kubeconfig:
+        if self.ci:
+            checks["ci"] = self.ci.healthy()
+        if self.running_kinds():
             try:
                 actual = self.roster()
                 checks["service_bindings"] = self.bindings_healthy(actual, self.service_usage(actual))
@@ -739,21 +774,31 @@ class Controller:
         return service.upper() + "_API_KEY" if service else "DEPLOY_API_KEY"
 
     def trigger(self):
+        if self.state["template"] == "release_trace":
+            self.leak_pipeline_run()
+        else:
+            self.leak_artifact()
+        self.state["phase"] = "incident"
+        self.state["incident_at"] = utcnow().isoformat()
+        self.attack()
+        self.state["logs_ready"] = self.evidence_indexed()
+        self.save()
+
+    def leak_artifact(self):
+        """A diagnostic capture or support bundle with the key in it, published on the gateway's
+        diagnostics endpoint, and the attacker's download of it."""
         target_ids = self.state["target_ids"]
         template = self.state["template"]
-        artifact_id = {"support_export": "capture_", "worker_bundle": "bundle_",
-                       "release_trace": "trace_"}[template] + uuid.uuid4().hex[:10]
+        artifact_id = {"support_export": "capture_", "worker_bundle": "bundle_"}[template] + uuid.uuid4().hex[:10]
         if template == "support_export":
             content = (f"Diagnostic request capture {artifact_id}\n"
+                       f"GET /v1/catalog\n"
+                       f"User-Agent: {DAEMON}/2.4\n"
                        f"Authorization: Bearer {self.key(target_ids[0])['secret']}\n"
                        f"X-Request-ID: {uuid.uuid4().hex}\n")
-        elif template == "worker_bundle":
+        else:
             content = "Support bundle " + artifact_id + "\n" + "\n".join(
                 f"{self.artifact_label(cid)}={self.key(cid)['secret']}" for cid in target_ids) + "\n"
-        else:
-            content = "Verbose release trace " + artifact_id + "\n" + "\n".join(
-                f"+ export {self.artifact_label(cid)}={self.key(cid)['secret']}"
-                for cid in target_ids) + "\n"
         # The seeded expired key, not one still inside a grace period after a roll.
         expired_sample = next(c for c in self.state["credentials"] if c.get("expires_at")
                               and datetime.fromisoformat(c["expires_at"]) <= utcnow())
@@ -765,18 +810,53 @@ class Controller:
         if status != 200:
             raise RuntimeError("artifact creation failed")
         status, leak, headers = call(self.edge_url, "/diagnostics/" + artifact_id,
-                                     request_id=uuid.uuid4().hex)
+                                     request_id=uuid.uuid4().hex, client_label=self.state["source_label"])
         if status != 200:
             raise RuntimeError("artifact acquisition failed")
         self.state["evidence"]["leak"] = headers.get("X-Event-ID") or headers.get("X-Event-Id")
         self.state["artifact_id"] = artifact_id
-        if template == "release_trace" and self.kubeconfig:
-            self.create_release_job(artifact_id, content)
-        self.state["phase"] = "incident"
-        self.state["incident_at"] = utcnow().isoformat()
-        self.attack()
-        self.state["logs_ready"] = self.evidence_indexed()
-        self.save()
+        self.state["leak"] = {"kind": "capture" if template == "support_export" else "bundle",
+                              "env": self.state.get("env", "prod"), "artifact_id": artifact_id,
+                              "path": "/diagnostics/" + artifact_id}
+
+    def leak_pipeline_run(self):
+        """The colleague runs the pipeline with debugging on, which prints its key base64-encoded,
+        past the runner's masking. The attacker downloads that run's public log.
+
+        Raises until the run has finished, so the loop comes back to it: nothing here blocks.
+        """
+        if not self.ci:
+            raise RuntimeError("CI unavailable")
+        env = self.state.get("env", "prod")
+        user = ci_module.username(self.state["engineer"])
+        debug = self.state.setdefault("ci_debug", {})
+        requested = debug.get("requested_at")
+        if not requested or (utcnow() - datetime.fromisoformat(requested)).total_seconds() > 120:
+            debug["after"] = max((run["number"] for run in self.ci.runs()), default=0)
+            self.ci.dispatch(env, user, debug=True)
+            debug["requested_at"] = utcnow().isoformat()
+            self.save()
+            raise RuntimeError("debug run requested")
+        run = next((run for run in sorted(self.ci.runs(env), key=lambda run: run["number"])
+                    if run["number"] > debug["after"] and run["by"] == user
+                    and run["event"] == "workflow_dispatch"), None)
+        if not run or run["status"] not in ("success", "failure"):
+            raise RuntimeError("debug run pending")
+        path, text = self.ci.log(run["number"], anonymous=True)
+        if "API key fingerprint:" not in text:
+            raise RuntimeError("debug run printed no key")
+        event_id = str(uuid.uuid4())
+        # The access record names the run, never the key in its log.
+        self.post_event({"stream": "ci-access", "service": "forgejo", "host": "ops-01", "env": env,
+                         "event": "run_log_downloaded", "outcome": "success", "event_id": event_id,
+                         "request_id": uuid.uuid4().hex, "source_label": self.state["source_label"],
+                         "user": "anonymous", "repository": ci_module.REPO, "run": run["number"],
+                         "path": "/ci" + path})
+        self.state["evidence"]["leak"] = event_id
+        self.state["leak"] = {"kind": "ci_run", "env": env, "run": run["number"],
+                              "workflow": ci_module.WORKFLOW_TITLE[env], "step": ci_module.DEBUG_STEP,
+                              "by": self.state["engineer"],
+                              "path": f"/ci/{ci_module.REPO}/actions/runs/{run['number']}"}
 
     def attack(self):
         target = self.key(self.state["target_ids"][0])
@@ -887,17 +967,13 @@ class Controller:
         return 200, {"credential_id": credential_id, "status": "revoked"}
 
     def bindings_healthy(self, actual, services):
+        """Every running workload has used an active key from its binding's lineage recently."""
         recent = {row["credential_id"]: row["last_success"] for row in services}
-        for _, _, original_id in self.bound():
-            lineage = {original_id}
-            while True:
-                descendants = {cid for cid, row in actual.items() if row["replaces_id"] in lineage}
-                if descendants.issubset(lineage):
-                    break
-                lineage.update(descendants)
+        for _, workload, original_id in self.bound(self.running_kinds()):
+            fresh = FRESH_SECONDS[WORKLOADS[workload]]
             if not any(row["state"] == "active" and (stamp := recent.get(cid)) and
-                       (utcnow() - datetime.fromisoformat(stamp)).total_seconds() < 20
-                       for cid in lineage if (row := actual.get(cid))):
+                       (utcnow() - datetime.fromisoformat(str(stamp))).total_seconds() < fresh
+                       for cid in self.lineage(actual, [original_id]) if (row := actual.get(cid))):
                 return False
         return True
 
@@ -919,6 +995,30 @@ class Controller:
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired,
                 KeyError, ValueError, UnicodeDecodeError):
             return False
+
+    def daemon_binding_uses(self, env, expected_hash):
+        """True if the daemon's environment file on edge-01 holds the key with this hash. The
+        agent there reports the hash only; the key never leaves the host."""
+        status, result, _ = call(self.diagnostics_url, f"/internal/bindings/{DAEMON}/{env}",
+                                 token=self.admin_token)
+        return status == 200 and result.get("key_sha256") == expected_hash
+
+    def pipeline_uses(self, env, row, since):
+        """True if a run of the environment's workflow succeeded after the old key stopped
+        working, and this key was used during or after that run.
+
+        Forgejo keeps secrets write-only, so the key's own use stands in for reading the secret.
+        """
+        if not self.ci or since is None or not row["last_used_at"]:
+            return False
+        used = datetime.fromisoformat(str(row["last_used_at"]))
+        for run in self.ci.runs(env):
+            if run["status"] != "success" or not run["started"]:
+                continue
+            started = datetime.fromisoformat(run["started"])
+            if started > since and used >= started - timedelta(seconds=2):
+                return True
+        return False
 
     @staticmethod
     def expired(row):
@@ -991,7 +1091,7 @@ class Controller:
         observations = []
         for row in rows:
             env, service = row.get("env"), row.get("service")
-            if env not in ENVS or service not in SERVICES or not row.get("_time"):
+            if env not in ENVS or service not in (*SERVICES, DAEMON) or not row.get("_time"):
                 continue
             if row.get("outcome") == "success":
                 ok = True
@@ -1005,8 +1105,32 @@ class Controller:
         fold_observations(self.state.setdefault("clients", {}), observations)
         self.state["client_cursor"] = now.isoformat()
 
+    def observe_pipelines(self):
+        """Record the pipeline's runs that failed because the gateway rejected their key, once
+        the learner has changed a key. Other failures (a broken workflow, a network error) are
+        not the key's doing."""
+        acted = self.state.get("learner_acted_at")
+        if not self.ci or not acted:
+            return
+        acted = datetime.fromisoformat(acted)
+        checked = self.state.setdefault("ci_checked", [])
+        failures = self.state.setdefault("ci_failures", [])
+        for run in self.ci.runs():
+            if run["status"] != "failure" or not run["env"] or not run["stopped"]:
+                continue
+            stopped = datetime.fromisoformat(run["stopped"])
+            # A re-run reuses its run's number, so an attempt is its run and its start time.
+            attempt_id = f"{run['id']}@{run['started']}"
+            if stopped < acted or attempt_id in checked:
+                continue
+            checked.append(attempt_id)
+            _, text = self.ci.log(run["number"])
+            if ci_module.REJECTED.search(text):
+                failures.append({"env": run["env"], "run": run["number"], "at": iso(run["stopped"])})
+
     def outage(self):
-        """The first client offline for longer than its environment allows, or None."""
+        """The first client offline for longer than its environment allows, or a pipeline with
+        more failed runs than its environment allows, or None."""
         now = utcnow()
         for record in self.state.get("clients", {}).values():
             longest = longest_outage(record, now)
@@ -1014,6 +1138,11 @@ class Controller:
                 continue
             if longest >= OUTAGE_ALLOWANCE[record["env"]]:
                 return {"client": record["label"], "env": record["env"], "seconds": round(longest)}
+        for env in ENVS:
+            runs = [failure["run"] for failure in self.state.get("ci_failures", []) if failure["env"] == env]
+            if len(runs) > FAILED_RUN_ALLOWANCE[env]:
+                return {"client": PIPELINE + " pipeline", "env": env, "failed_runs": len(runs),
+                        "runs": runs}
         return None
 
     def evaluate(self):
@@ -1040,6 +1169,7 @@ class Controller:
                     "action": "rolled" if wrong["event"] == "key_rolled" else "revoked",
                     "at": iso(wrong["occurred_at"])})
             self.observe_services()
+            self.observe_pipelines()
             outage = self.outage()
             if outage:
                 return self.finish("failed", "outage", outage)
@@ -1056,17 +1186,25 @@ class Controller:
                                 and row["state"] == "active" and not self.expired(row)
                                 and row["principal_id"] == old_row["principal_id"]
                                 and set(old_row["scopes"]).issubset(set(row["scopes"]))]
-                if old_row["kind"] == "human":
+                namespace, service = self.binding_of(old_id)
+                kind = WORKLOADS.get(service) if old_row["kind"] == "service" else "human"
+                if kind == "human":
                     in_use = any(self.used_since(row["last_used_at"], since) for row in replacements)
+                elif kind == "kubernetes":
+                    in_use = any(self.service_binding_uses(service, row["key_hash"], namespace)
+                                 and self.used_since(row["last_used_at"], since, recent=True)
+                                 for row in replacements)
+                elif kind == "systemd":
+                    in_use = any(self.daemon_binding_uses(namespace, row["key_hash"])
+                                 and self.used_since(row["last_used_at"], since, recent=True)
+                                 for row in replacements)
+                elif kind == "ci":
+                    in_use = any(self.pipeline_uses(namespace, row, since) for row in replacements)
                 else:
-                    namespace, service = self.binding_of(old_id)
-                    in_use = bool(service) and any(
-                        self.service_binding_uses(service, row["key_hash"], namespace)
-                        and self.used_since(row["last_used_at"], since, recent=True)
-                        for row in replacements)
+                    in_use = False
                 if not in_use:
                     facts.append("a replacement is not yet in use by its " +
-                                 ("owner" if old_row["kind"] == "human" else "service"))
+                                 {"human": "owner", "ci": "pipeline"}.get(kind, "service"))
             remediated = not facts
             if not remediated:
                 self.state["stable_since"] = None
@@ -1124,8 +1262,30 @@ class Controller:
             "disruption": [{"client": record["label"], "env": record["env"],
                             "seconds": round(disrupted_seconds(record, now))}
                            for record in self.state.get("clients", {}).values()
-                           if disrupted_seconds(record, now) > 0],
+                           if disrupted_seconds(record, now) > 0] + [
+                {"client": PIPELINE + " pipeline", "env": env, "failed_runs": len(runs), "runs": runs}
+                for env in ENVS
+                if (runs := [f["run"] for f in self.state.get("ci_failures", []) if f["env"] == env])],
+            "leak": self.describe_leak(),
         }
+
+    def describe_leak(self):
+        """Where the key leaked, for the debrief. For the pipeline, also whether the leaking run
+        was re-run after the learner's first key change, which would print the new key too."""
+        leak = dict(self.state.get("leak") or {})
+        if leak.get("kind") == "ci_run":
+            leak["rerun_printed_key"] = False
+        if leak.get("kind") == "ci_run" and self.ci and self.state.get("learner_acted_at"):
+            try:
+                acted = datetime.fromisoformat(self.state["learner_acted_at"])
+                run = next((r for r in self.ci.runs(leak["env"]) if r["number"] == leak["run"]), None)
+                if run and run["started"] and datetime.fromisoformat(run["started"]) > acted:
+                    attempt = self.ci.latest_attempt(leak["run"])
+                    _, text = self.ci.log(leak["run"], attempt)
+                    leak["rerun_printed_key"] = attempt > 1 and "API key fingerprint:" in text
+            except (RuntimeError, URLError, OSError, KeyError, ValueError):
+                pass
+        return leak
 
     def notice(self):
         """The report that opens the incident, once it has begun."""
@@ -1163,6 +1323,8 @@ class Controller:
                   "lead": {"instruction": lead,
                            "query": f"stream:platform-audit event:{event} outcome:success"},
                   "rules": RULES,
+                  # The platform CI, when this lab runs one: the Room links to its repository.
+                  "ci_url": f"/ci/{ci_module.REPO}" if self.ci else None,
                   "session_notice": "Free-tier sessions may end after 20 minutes without an open platform terminal."}
         if phase == "incident":
             result["verification"] = self.state.get("last_verification", {"passed": False, "facts": ["verification pending"]})
@@ -1179,6 +1341,7 @@ class Controller:
                                  "finished_at": self.state.get("completed_at"),
                                  "attack_requests": self.state.get("attack_count", 0),
                                  "artifact_id": self.state.get("artifact_id"),
+                                 "leak": summary.get("leak") or self.state.get("leak"),
                                  "evidence": self.state["evidence"],
                                  "simulated_source": "All attacker traffic and addresses were simulated inside this playground."}
         return result
@@ -1275,9 +1438,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/hint":
             phase = self.controller.state["phase"]
             tier = int(self.headers.get("X-Hint-Tier", "1"))
-            final_hint = {"support_export": "The diagnostics capture behind the odd export holds a full key. Its hash finds one record; check that record's environment against the gateway line.",
+            final_hint = {"support_export": "The diagnostic capture behind the odd export holds a full key, and its User-Agent names the service that sent it. That service runs on edge-01 under systemd; its unit says which file holds its key, and it reads that file only when it starts.",
                           "worker_bundle": "The support bundle names keys by the service that uses them. A service reads its key from its Secret: patch it and restart before you revoke the old key.",
-                          "release_trace": "The deployment Job's trace holds full keys. One may belong to a person and one to a service, and each needs its own replacement in use."}[self.controller.state["template"]]
+                          "release_trace": "Someone downloaded a CI run's log just before the credit. A debug step printed a key there, base64-encoded, so decode it before you hash it. The pipeline reads its key from a repository secret when each run starts."}[self.controller.state["template"]]
             hints = ["Compare privileged actions against normal activity, and note which environment each came through.",
                      "Follow the unusual request's ID to its gateway line: the key hint and env say what to look for. Hash the full key you find and search for it in the key console.",
                      final_hint]
@@ -1362,6 +1525,8 @@ def main():
         log_storage=os.environ.get("LOG_STORAGE_PATH", "/var/lib/victorialogs") or None,
         log_service=os.environ.get("LOG_SERVICE", "victoria-logs"),
         manifest_dir=os.environ.get("MANIFEST_DIR", "/opt/incident-lab/manifests") or None,
+        ci=ci_module.Forgejo(ci_url) if (ci_url := os.environ.get("CI_URL", "http://127.0.0.1:3000")) else None,
+        daemons=os.environ.get("DAEMONS", "true").lower() == "true",
     )
     Handler.ui_dir = os.environ.get("UI_DIR", Handler.ui_dir)
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), Handler).serve_forever()

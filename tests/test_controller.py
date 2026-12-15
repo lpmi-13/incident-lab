@@ -16,7 +16,9 @@ from lab.business import Handler as BusinessHandler, Store as BusinessStore
 from lab.controller import LEARNER, Controller, Handler as RoomHandler, call, make_scenario
 from lab.diagnostics import Handler as DiagnosticsHandler
 from lab import controller as controller_module
-from tests.helpers import database_url, gateway, reset_database, serve, env_schema_dsn
+from lab.ci import WORKFLOW_TITLE
+from tests.helpers import (FakeCI, FakeDaemon, database_url, gateway, reset_database, serve,
+                           env_schema_dsn)
 
 
 class EnvTestBusinessHandler(BusinessHandler):
@@ -32,6 +34,9 @@ def start_stack(dsn, tmp_path, token="test-admin-token"):
     EnvTestBusinessHandler.admin_token = token
     DiagnosticsHandler.directory = tmp_path / "diagnostics"
     DiagnosticsHandler.admin_token = token
+    # The daemon's environment files go here; "restarting" its unit is the test's job.
+    DiagnosticsHandler.binding_dir = tmp_path / "etc"
+    DiagnosticsHandler.restart = ("true",)
     servers = {}
     for name, handler in (("auth", AuthHandler), ("app", BusinessHandler),
                           ("app_test", EnvTestBusinessHandler), ("diag", DiagnosticsHandler)):
@@ -51,6 +56,7 @@ def stack_controller(urls, tmp_path, token, **kwargs):
 
 def test_service_binding_health_follows_rotation_lineage():
     controller = object.__new__(Controller)
+    controller.kubeconfig = "/tmp/test-kubeconfig"
     controller.state = {"bindings": {"prod": {"export": "old"}, "test": {}}}
     roster = {
         "old": {"state": "revoked", "replaces_id": None},
@@ -355,7 +361,10 @@ def test_console_lists_hashes_and_acts_as_the_learner(tmp_path, monkeypatch):
 
 def test_a_rolled_human_key_moves_its_owner_to_the_replacement(tmp_path, monkeypatch):
     controller = console_controller(tmp_path)
-    target = controller.key(controller.state["target_ids"][0])
+    # Exposed keys are never people's, but a learner can still roll one (and fail the run).
+    humans = {p["principal_id"] for p in controller.state["principals"] if p["kind"] == "human"}
+    target = next(c for c in controller.state["credentials"] if c["principal_id"] in humans
+                  and c["env"] == "prod" and c.get("state", "active") == "active" and not c.get("expires_at"))
     controller.record_learner_roll(target["credential_id"],
                                    {"credential_id": "cred_" + "e" * 16, "key": "nw_live_" + "E" * 32}, 300)
     replacement = controller.key("cred_" + "e" * 16)
@@ -377,10 +386,37 @@ def test_a_rolled_human_key_moves_its_owner_to_the_replacement(tmp_path, monkeyp
     assert not any(c["credential_id"] == "cred_" + "d" * 16 for c in controller.state["credentials"])
 
 
+def give_workload_its_key(controller, tmp_path, ci, daemon, cid, new_key, env):
+    """What the learner does after a roll: hand the new key to whatever uses the old one."""
+    workload = controller.binding_of(cid)[1]
+    kind = controller_module.WORKLOADS[workload]
+    if kind == "systemd":
+        path = tmp_path / "etc" / "partner-sync" / (env + ".env")
+        path.write_text(path.read_text().replace(controller.key(cid)["secret"], new_key))
+        daemon.restart(env)
+    elif kind == "ci":
+        ci.set_secret(env, new_key)
+    return kind
+
+
+def use_workload_key(controller, ci, daemon, cid, new_key, env, edge_url):
+    """The workload's own next request, with whatever key it now holds."""
+    workload = controller.binding_of(cid)[1]
+    kind = controller_module.WORKLOADS[workload]
+    if kind == "systemd":
+        return daemon.tick(env)
+    if kind == "ci":
+        return 200 if ci.run(env)["status"] == "success" else 401
+    # A Kubernetes pod reads its patched Secret; this fixture has no cluster, so call as it would.
+    principal = next(p for p in controller.state["principals"]
+                     if p["principal_id"] == controller.key(cid)["principal_id"])
+    path = "/v1/credits" if "credits:write" in controller.key(cid)["scopes"] else "/v1/exports"
+    return call(edge_url, path, method="POST", secret=new_key, data={"tenant_id": principal["tenant_id"]})[0]
+
+
 @pytest.mark.parametrize("env", ["prod", "test"])
 @pytest.mark.parametrize("template,two_key", [
-    ("support_export", False), ("worker_bundle", False),
-    ("worker_bundle", True), ("release_trace", False), ("release_trace", True),
+    ("support_export", False), ("worker_bundle", False), ("worker_bundle", True), ("release_trace", False),
 ])
 def test_incident_resolves_through_the_console(tmp_path, monkeypatch, template, two_key, env):
     dsn = database_url()
@@ -389,17 +425,34 @@ def test_incident_resolves_through_the_console(tmp_path, monkeypatch, template, 
     # The incident runs through its own environment's gateway listener.
     edge_url = urls["edge" if env == "prod" else "edge_test"]
     other_edge = urls["edge_test" if env == "prod" else "edge"]
+    gateways = {"prod": urls["edge"], "test": urls["edge_test"]}
+    ci = FakeCI(gateways)
     try:
-        controller = stack_controller(urls, tmp_path, token, template=template, two_key=two_key, env=env)
+        controller = stack_controller(urls, tmp_path, token, template=template, two_key=two_key, env=env,
+                                      ci=ci, daemons=True)
         controller.stop.set()  # Drive every evaluation from the test, not the background loop.
         controller.thread.join(timeout=2)
         # The HTTP integration fixture has no Kubernetes Secret; the dedicated binding test covers it.
         monkeypatch.setattr(controller, "service_binding_uses", lambda *_: True)
-        # 21 usable keys in each environment: the same owners and key names in both.
+        # Provisioning wrote the daemon's files on "edge-01" and set up the pipeline, whose first
+        # runs used each environment's bound key.
+        daemon = FakeDaemon(tmp_path / "etc", gateways)
+        assert all(daemon.tick(e) == 200 for e in gateways)
+        assert ci.resets == 1 and [r["status"] for r in ci.runs()] == ["success", "success"]
+        for e in ("prod", "test"):
+            bound = controller.key(controller.state["bindings"][e]["partner-sync"])["secret"]
+            assert daemon.keys[e] == bound and bound not in json.dumps(controller.public_status())
+            assert ci.secrets[e] == controller.key(controller.state["bindings"][e]["billing-reconcile"])["secret"]
+        # 25 usable keys in each environment: the same owners and key names in both.
         usable = [c for c in controller.state["credentials"]
                   if c.get("state", "active") == "active" and not c.get("expires_at")]
-        assert sum(c["env"] == "prod" for c in usable) == sum(c["env"] == "test" for c in usable) == 21
+        assert sum(c["env"] == "prod" for c in usable) == sum(c["env"] == "test" for c in usable) == 25
         controller.start()
+        if template == "release_trace":
+            # The colleague's debug run comes first; the incident starts once its log is taken.
+            with pytest.raises(RuntimeError, match="debug run requested"):
+                controller.trigger()
+            assert controller.state["phase"] == "baseline"
         controller.trigger()
         target_id = controller.state["target_ids"][0]
         target = controller.key(target_id)
@@ -411,8 +464,18 @@ def test_incident_resolves_through_the_console(tmp_path, monkeypatch, template, 
             assert conn.execute("SELECT count(*) FROM audit_events WHERE event_id = %s",
                                 (controller.state["evidence"]["action"],)).fetchone()[0] == 1
         # The leak holds the full keys but never their IDs: the record is found by its hash.
-        leak = call(urls["edge"], "/diagnostics/" + controller.state["artifact_id"])[1]["content"]
-        assert all(controller.key(cid)["secret"] in leak for cid in controller.state["target_ids"])
+        leak_record = controller.state["leak"]
+        if template == "release_trace":
+            run = next(r for r in ci.runs(env) if r["number"] == leak_record["run"])
+            assert run["by"] == "." .join(controller.state["engineer"].lower().split())
+            leak = ci.log(run["number"])[1]
+            assert base64.b64encode(target["secret"].encode()).decode() in leak
+            assert target["secret"] not in leak  # Masked in plain form; not in base64.
+            assert leak_record["kind"] == "ci_run" and leak_record["workflow"] == WORKFLOW_TITLE[env]
+        else:
+            leak = call(urls["edge"], "/diagnostics/" + controller.state["artifact_id"])[1]["content"]
+            assert all(controller.key(cid)["secret"] in leak for cid in controller.state["target_ids"])
+            assert leak_record["kind"] == ("capture" if template == "support_export" else "bundle")
         assert not any(c["credential_id"] in leak for c in controller.state["credentials"])
         RoomHandler.controller = controller
         RoomHandler.ui_dir = str(tmp_path / "ui")
@@ -423,6 +486,7 @@ def test_incident_resolves_through_the_console(tmp_path, monkeypatch, template, 
         matches = [row for row in listing if row["key_hash"] == key_hash(target["secret"])]
         assert [row["credential_id"] for row in matches] == [target_id]
         assert matches[0]["env"] == env and matches[0]["status"] == "active"
+        assert matches[0]["kind"] == "service"
         assert target["secret"] not in json.dumps(listing)
         history = call(room_url, "/api/console/keys/" + target_id)[1]["events"]
         assert any(event["event"].startswith("scope") and event["actor_name"] == controller.state["engineer"]
@@ -431,27 +495,23 @@ def test_incident_resolves_through_the_console(tmp_path, monkeypatch, template, 
         assert controller.state["evidence"]["leak"]
         assert controller.state["evidence"]["privilege"]
         assert controller.evaluate()["passed"] is False
-        for i, cid in enumerate(controller.state["target_ids"]):
-            kind = next(p["kind"] for p in controller.state["principals"]
-                        if p["principal_id"] == controller.key(cid)["principal_id"])
+        kinds = []
+        for cid in controller.state["target_ids"]:
             status, replacement, _ = call(room_url, f"/api/console/keys/{cid}/roll", method="POST",
                                           data={"grace_seconds": None})
             assert status == 200 and replacement["key"].startswith(controller_module.ENV_PREFIX[env])
-            assert controller.evaluate()["passed"] is False  # The old key still works.
+            kinds.append(give_workload_its_key(controller, tmp_path, ci, daemon, cid, replacement["key"], env))
+            assert use_workload_key(controller, ci, daemon, cid, replacement["key"], env, edge_url) == 200
+            verdict = controller.evaluate()
+            assert verdict["passed"] is False  # The old key still works.
+            assert "an exposed key is still accepted" in verdict["facts"]
             assert call(room_url, f"/api/console/keys/{cid}/revoke", method="POST", data={})[0] == 200
-            assert controller.evaluate()["passed"] is False  # An unused replacement is insufficient.
-            if kind == "service":
-                principal = next(p for p in controller.state["principals"]
-                                 if p["principal_id"] == controller.key(cid)["principal_id"])
-                path = "/v1/credits" if "credits:write" in controller.key(cid)["scopes"] else "/v1/exports"
-                assert call(edge_url, path, method="POST", secret=replacement["key"],
-                            data={"tenant_id": principal["tenant_id"]})[0] == 200
-            else:
-                # The owner moved to the replacement when it was rolled.
-                assert controller.key(replacement["credential_id"])["secret"] == replacement["key"]
-                assert call(edge_url, "/v1/catalog", secret=replacement["key"])[0] == 200
-            if i < len(controller.state["target_ids"]) - 1:
-                assert controller.evaluate()["passed"] is False
+            verdict = controller.evaluate()
+            assert verdict["passed"] is False  # Not yet used since the old key stopped working.
+            assert any(fact.startswith("a replacement is not yet in use") for fact in verdict["facts"])
+            assert use_workload_key(controller, ci, daemon, cid, replacement["key"], env, edge_url) == 200
+        expected_kind = {"support_export": "systemd", "worker_bundle": "kubernetes", "release_trace": "ci"}[template]
+        assert set(kinds) == {expected_kind}
         events = call(urls["auth"], "/v1/keys/" + target_id + "/events", token=token)[1]["events"]
         assert [e["actor_kind"] for e in events if e["event"] in ("key_rolled", "key_revoked")] == \
             ["learner", "learner"]
@@ -470,6 +530,9 @@ def test_incident_resolves_through_the_console(tmp_path, monkeypatch, template, 
         assert sorted(a["action"] for a in debrief["actions"]) == \
             sorted(["rolled", "revoked"] * len(controller.state["target_ids"]))
         assert all(a["on_compromised_key"] for a in debrief["actions"]) and debrief["disruption"] == []
+        assert debrief["leak"]["kind"] == leak_record["kind"]
+        if template == "release_trace":
+            assert debrief["leak"]["rerun_printed_key"] is False
         # The scenario is over: the console no longer changes keys.
         assert call(room_url, f"/api/console/keys/{target_id}/roll", method="POST", data={})[1] == \
             {"error": "no_active_incident"}
@@ -481,7 +544,9 @@ def test_incident_resolves_through_the_console(tmp_path, monkeypatch, template, 
             with urlopen(room_url + page) as response:
                 assert 'id="root"' in response.read().decode()
         # The report opens the incident without naming its environment, the keys or their owners.
-        notice = call(room_url, "/api/status")[1]["notice"]
+        status = call(room_url, "/api/status")[1]
+        notice = status["notice"]
+        assert status["ci_url"] == "/ci/platform/billing-jobs"
         assert notice["channel"] == controller_module.NOTICES[template]["channel"]
         assert notice["body"] and notice["author"] and notice["role"] and notice["place"]
         assert notice["customer"] in notice["body"] + notice["role"]  # Which customer was touched.
@@ -490,6 +555,9 @@ def test_incident_resolves_through_the_console(tmp_path, monkeypatch, template, 
         assert not any(word in shown for word in ("prod", "test", "nw_live", "nw_test"))
         assert not any(c["credential_id"] in shown for c in controller.state["credentials"])
         assert notice["author"] not in {p["display_name"] for p in controller.state["principals"]}
+        # Every workload is healthy again on its new key.
+        assert all(daemon.tick(e) == 200 for e in gateways)
+        ci.run("prod"), ci.run("test")
         assert call(room_url, "/api/preflight")[1]["ready"]
     finally:
         for server in servers:
@@ -514,30 +582,6 @@ def test_seed_replay_for_every_template():
             second = make_scenario(seed, template, two_key)
             assert first["target_ids"] == second["target_ids"]
             assert [c["secret"] for c in first["credentials"]] == [c["secret"] for c in second["credentials"]]
-
-
-def test_release_job_holds_leak_in_selected_secret(monkeypatch):
-    resources = []
-
-    def fake_run(command, **kwargs):
-        if kwargs.get("input"):
-            resources.append(json.loads(kwargs["input"]))
-        return None
-
-    monkeypatch.setattr("lab.controller.subprocess.run", fake_run)
-    controller = object.__new__(Controller)
-    controller.kubeconfig = "/tmp/test-kubeconfig"
-    controller.state = {"evidence": {}}
-    controller.create_release_job("trace_1234567890", "credential cil_synthetic-secret")
-    assert resources[0]["kind"] == "Secret"
-    assert all(item["metadata"]["labels"] == {controller_module.SCENARIO_LABEL: "true"}
-               for item in resources)  # A new scenario deletes both by this label.
-    assert resources[0]["stringData"]["trace"] == "credential cil_synthetic-secret"
-    assert resources[1]["kind"] == "Job"
-    assert "cil_synthetic-secret" not in json.dumps(resources[1])
-    script = resources[1]["spec"]["template"]["spec"]["containers"][0]["command"][2]
-    compile(script, "release-trace-job", "exec")
-    assert controller.state["evidence"]["trace"]
 
 
 def bare_controller(tmp_path, state):
@@ -625,25 +669,23 @@ def test_reset_provisioning_rebuilds_the_world_in_order(tmp_path, monkeypatch):
     controller.provision()
 
     names = [step[2] if step[0] == "call" else " ".join(step) for step in steps]
-    assert names.index("/internal/artifacts") < names.index("kubectl -n prod")
-    assert names.index("/internal/artifacts") < names.index("kubectl -n test")
+    assert names.index("/internal/artifacts") < names.index("/internal/bootstrap")
     assert names.index("kubectl apply -f") < names.index("/internal/bootstrap")
     assert names[-2:] == ["systemctl stop victoria-logs", "systemctl start victoria-logs"]
     assert ("call", "DELETE", "/internal/artifacts") in steps
     commands = [" ".join(step) for step in steps if step[0] != "call"]
-    # Each environment: delete scenario artifacts, one restart, then one status per Deployment.
+    # Each environment: one restart, then one status per Deployment.
     for env in ("prod", "test"):
-        assert commands.count("kubectl -n " + env) == 2 + len(controller_module.RESTART_ON_RESET[env])
+        assert commands.count("kubectl -n " + env) == 1 + len(controller_module.RESTART_ON_RESET[env])
     assert commands.count("kubectl -n platform") == 2  # The key service: restart and status.
     bound = {(item["metadata"]["namespace"], item["metadata"]["name"]): item["stringData"]
              for item in applied}
-    assert len(bound) == 8
-    for env, services in controller.state["bindings"].items():
-        for service, credential_id in services.items():
-            # The client's Secret holds its key and tenant only; its key ID would skip the hash step.
-            assert controller.key(credential_id)["env"] == env
-            assert bound[env, service + "-key"] == {"api_key": controller.key(credential_id)["secret"],
-                                                    "tenant_id": bound[env, service + "-key"]["tenant_id"]}
+    assert len(bound) == 8  # Only the Kubernetes services have Secrets.
+    for env, service, credential_id in controller.bound({"kubernetes"}):
+        # The client's Secret holds its key and tenant only; its key ID would skip the hash step.
+        assert controller.key(credential_id)["env"] == env
+        assert bound[env, service + "-key"] == {"api_key": controller.key(credential_id)["secret"],
+                                                "tenant_id": bound[env, service + "-key"]["tenant_id"]}
     # One key service for both environments, and each environment's own business API.
     assert sum(step == ("call", "POST", "/internal/bootstrap") for step in steps) == 3
     assert storage.is_dir() and not any(storage.iterdir())
@@ -732,10 +774,21 @@ def seed_for(variant, env=None):
                 and env in (None, controller_module.choose_env(seed)))
 
 
+def trigger_incident(controller):
+    """Trigger, coming back while the pipeline's debug run is still pending, as the loop does."""
+    for _ in range(3):
+        try:
+            return controller.trigger()
+        except RuntimeError as exc:
+            if "debug run" not in str(exc):
+                raise
+    raise AssertionError("the incident did not start")
+
+
 @pytest.mark.parametrize("variant,env", [
     (("support_export", False), "test"), (("worker_bundle", False), "prod"),
     (("worker_bundle", True), "test"), (("release_trace", False), "prod"),
-    (("release_trace", True), "test"),
+    (("release_trace", False), "test"),
 ])
 def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, variant, env):
     dsn = database_url()
@@ -743,12 +796,13 @@ def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, va
     token = "test-admin-token"
     urls, servers = start_stack(dsn, tmp_path, token)
     edge_url = urls["edge"]
+    ci = FakeCI({"prod": urls["edge"], "test": urls["edge_test"]})
     try:
-        controller = stack_controller(urls, tmp_path, token, seed="ab" * 32)
+        controller = stack_controller(urls, tmp_path, token, seed="ab" * 32, ci=ci, daemons=True)
         controller.stop.set()  # Drive every phase from the test, not the background loop.
         controller.thread.join(timeout=2)
         controller.start()
-        controller.trigger()
+        trigger_incident(controller)
         old = controller.state
         old_secret = controller.key(old["target_ids"][0])["secret"]
         old_test_secret = next(c["secret"] for c in old["credentials"] if c["env"] == "test")
@@ -756,9 +810,18 @@ def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, va
         assert call(urls["edge_test"], "/v1/whoami", secret=old_test_secret)[0] == 200
         assert call(edge_url, "/diagnostics/" + old["artifact_id"])[0] == 200
 
+        old_daemon_file = (tmp_path / "etc" / "partner-sync" / "prod.env").read_text()
+        ci.run("prod")
         controller.new_scenario()
         controller.provision()
         assert controller.state["phase"] == "ready" and controller.state["scenario_number"] == 2
+        # The daemon has new keys on edge-01, and the pipeline's repository was recreated: new
+        # secrets and only the two setup runs.
+        new_daemon_file = (tmp_path / "etc" / "partner-sync" / "prod.env").read_text()
+        assert new_daemon_file != old_daemon_file
+        assert controller.key(controller.state["bindings"]["prod"]["partner-sync"])["secret"] in new_daemon_file
+        assert ci.resets == 2 and len(ci.runs()) == 2
+        assert ci.secrets["test"] == controller.key(controller.state["bindings"]["test"]["billing-reconcile"])["secret"]
         assert controller.state["seed"] != old["seed"]
         assert controller.state["template"] == variant[0]
         assert controller.state["env"] == env
@@ -785,7 +848,7 @@ def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, va
         # The fresh scenario runs end to end on the replaced world.
         controller.seed_context()
         controller.start()
-        controller.trigger()
+        trigger_incident(controller)
         assert controller.state["phase"] == "incident"
         assert controller.state["evidence"]["action"] and controller.state["evidence"]["leak"]
         with psycopg.connect(dsn if env == "prod" else env_schema_dsn(dsn)) as conn:

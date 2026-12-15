@@ -1,0 +1,17 @@
+[Unit]
+Description=Forgejo (platform CI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=forgejo
+Group=forgejo
+WorkingDirectory=/var/lib/forgejo
+Environment=HOME=/var/lib/forgejo USER=forgejo
+ExecStartPre=+/usr/local/libexec/forgejo-setup
+ExecStart=/usr/local/bin/forgejo web --config /etc/forgejo/app.ini --work-path /var/lib/forgejo
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

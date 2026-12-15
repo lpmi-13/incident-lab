@@ -1,0 +1,18 @@
+[Unit]
+Description=Forgejo Actions runner for the platform CI (host mode)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ci-runner
+Group=ci-runner
+EnvironmentFile=/etc/incident-lab/ci-runner.env
+WorkingDirectory=/var/lib/forgejo-runner
+# Register once, offline, with the secret ops-01 registered for this runner.
+ExecStartPre=/bin/sh -c 'test -s .runner || exec /usr/local/bin/forgejo-runner create-runner-file --instance http://ops-01:3000 --secret "$CI_RUNNER_SECRET" --name edge-01'
+ExecStart=/usr/local/bin/forgejo-runner daemon --config /etc/forgejo-runner/config.yml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

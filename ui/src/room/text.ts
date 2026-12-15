@@ -1,4 +1,4 @@
-import type {Debrief, Env, Outcome, OutageDetail, RoomStatus, WrongKeyDetail} from '../lib/types'
+import type {Debrief, Env, Leak, Outcome, OutageDetail, RoomStatus, WrongKeyDetail} from '../lib/types'
 
 export const ENV_WORD: Record<Env, string> = {prod: 'production', test: 'test'}
 
@@ -6,6 +6,7 @@ const FACT_TEXT: Record<string, string> = {
     'an exposed key is still accepted': 'An exposed key still works at the gateway.',
     'a replacement is not yet in use by its owner': "A replacement key hasn't been used by its owner yet.",
     'a replacement is not yet in use by its service': "A replacement key isn't in use by its service yet.",
+    'a replacement is not yet in use by its pipeline': "A replacement key hasn't been used by a successful pipeline run yet.",
     'verification pending': 'The first check runs in a few seconds.',
     'verification unavailable': "The check couldn't reach a service. It retries every few seconds.",
     'incident has not begun': 'Checks start when the incident is reported.',
@@ -25,8 +26,7 @@ export function failureSentence(outcome: Outcome | undefined): string {
         return `A key that was not exposed was ${detail.action}.`
     }
     if (outcome?.reason === 'outage') {
-        const detail = outcome.detail as OutageDetail
-        return `The ${detail.client} in ${ENV_WORD[detail.env]} lost access for ${seconds(detail.seconds)}.`
+        return disruptionSentence(outcome.detail as OutageDetail)
     }
     return 'The debrief explains what happened.'
 }
@@ -59,6 +59,14 @@ export function summarize(status: RoomStatus): Summary {
                 lines: [...new Set((status.verification?.facts ?? ['verification pending'])
                     .map((fact) => FACT_TEXT[fact] ?? fact))]}
     }
+}
+
+export function disruptionSentence(detail: OutageDetail): string {
+    if (detail.failed_runs !== undefined) {
+        const runs = detail.failed_runs === 1 ? '1 run' : `${detail.failed_runs} runs`
+        return `The ${detail.client} in ${ENV_WORD[detail.env]} had ${runs} rejected for its key.`
+    }
+    return `The ${detail.client} in ${ENV_WORD[detail.env]} lost access for ${seconds(detail.seconds ?? 0)}.`
 }
 
 export function seconds(value: number): string {
@@ -98,10 +106,26 @@ export function story(debrief: Debrief, customer: string | null): string {
     const artifact = debrief.artifact_id ? ` (${debrief.artifact_id})` : ''
     switch (debrief.template) {
         case 'support_export':
-            return `A diagnostic capture${artifact} saved a request with its full Authorization header. Whoever read it used ${keys} to export ${whose} data.`
+            return `A diagnostic capture${artifact} saved one of the partner-sync daemon's requests with its full Authorization header. Whoever read it used ${keys} to export ${whose} data.`
         case 'worker_bundle':
             return `A support bundle${artifact} listed service keys by the service that uses them. Whoever read it used ${keys} to run an export of 50,000 rows from ${whose} account.`
-        case 'release_trace':
-            return `A deployment Job's verbose trace${artifact} printed full keys. Whoever read it used ${keys} to approve a $2,000.00 credit on ${whose} account.`
+        case 'release_trace': {
+            const run = debrief.leak?.run ? ` run ${debrief.leak.run}` : ' a run'
+            return `A debug step in the billing pipeline's${run} printed its key base64-encoded, which the CI's masking doesn't catch, and the run's log was public. Whoever downloaded it used ${keys} to approve a $2,000.00 credit on ${whose} account.`
+        }
     }
+}
+
+/** What is left of the leak after the fix: cleaning it up is not part of resolving the run. */
+export function leakAftermath(leak: Leak | null): string[] {
+    if (!leak) return []
+    if (leak.kind === 'ci_run') {
+        const lines = [`The log of run ${leak.run} of “${leak.workflow}” still shows the old key, and the workflow still has its “${leak.step}” step. In a real incident you would delete the log and remove that step, so the next debug run doesn't print the new key.`]
+        if (leak.rerun_printed_key) {
+            lines.push(`Run ${leak.run} was run again after the key changed, so its log now shows the new key too.`)
+        }
+        return lines
+    }
+    const what = leak.kind === 'capture' ? 'diagnostic capture' : 'support bundle'
+    return [`The ${what} is still served at ${leak.path} on the production gateway. In a real incident you would take it down and find out who published it.`]
 }

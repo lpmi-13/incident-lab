@@ -1,7 +1,7 @@
 import {RotateCcw} from 'lucide-react'
 import {formatDateTime} from '../lib/format'
 import type {Debrief as DebriefData, WrongKeyDetail} from '../lib/types'
-import {ENV_WORD, debriefTitle, failureSentence, rollText, seconds, story} from './text'
+import {ENV_WORD, debriefTitle, disruptionSentence, failureSentence, leakAftermath, rollText, story} from './text'
 
 /** A key named the way the console shows it: its name, and whose it is. */
 function KeyCell({owner, name}: {owner: string | null; name: string | null}) {
@@ -29,7 +29,6 @@ export function Debrief({debrief, customer, onNewScenario, busy}: {
     const evidence = [
         {label: "The attacker's first request", ids: debrief.evidence.action ? [debrief.evidence.action] : []},
         {label: 'The leak being read', ids: debrief.evidence.leak ? [debrief.evidence.leak] : []},
-        {label: 'The trace being written', ids: debrief.evidence.trace ? [debrief.evidence.trace] : []},
         {label: "The scope grant, in the key's audit", ids: debrief.evidence.privilege ?? []},
     ].filter((item) => item.ids.length)
     return (
@@ -49,6 +48,16 @@ export function Debrief({debrief, customer, onNewScenario, busy}: {
                 It happened in {ENV_WORD[debrief.env]}. The attacker sent {debrief.attack_requests} request
                 {debrief.attack_requests === 1 ? '' : 's'} with the exposed key through the {ENV_WORD[debrief.env]} gateway.
             </p>
+
+            {debrief.leak && (
+                <>
+                    <h3>Where the key leaked</h3>
+                    {leakAftermath(debrief.leak).map((line) => <p key={line}>{line}</p>)}
+                    {debrief.leak.kind === 'ci_run' && (
+                        <p><a href={debrief.leak.path} target="_blank" rel="noopener">Open run {debrief.leak.run} in CI</a></p>
+                    )}
+                </>
+            )}
 
             <h3>Exposed keys</h3>
             <ul className="debrief-keys">
@@ -89,9 +98,7 @@ export function Debrief({debrief, customer, onNewScenario, busy}: {
             {debrief.disruption.length === 0 ? <p className="muted">No client lost access.</p> : (
                 <ul className="debrief-list">
                     {debrief.disruption.map((item) => (
-                        <li key={item.env + item.client}>
-                            The {item.client} in {ENV_WORD[item.env]} lost access for {seconds(item.seconds)}.
-                        </li>
+                        <li key={item.env + item.client}>{disruptionSentence(item)}</li>
                     ))}
                 </ul>
             )}

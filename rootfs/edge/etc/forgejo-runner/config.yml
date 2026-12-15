@@ -1,0 +1,11 @@
+# Jobs labelled "edge" run directly on this host, as the ci-runner user.
+log:
+  level: warn
+runner:
+  file: /var/lib/forgejo-runner/.runner
+  capacity: 1
+  timeout: 5m
+  fetch_interval: 2s
+  labels: ["edge:host"]
+host:
+  workdir_parent: /var/lib/forgejo-runner/work

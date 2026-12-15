@@ -1,7 +1,7 @@
 [Unit]
 Description=Private Incident Lab controller
-After=network-online.target victoria-logs.service
-Wants=network-online.target
+After=network-online.target victoria-logs.service forgejo.service
+Wants=network-online.target forgejo.service
 
 [Service]
 EnvironmentFile=/etc/incident-lab/ops.env

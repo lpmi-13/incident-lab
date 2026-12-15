@@ -5,11 +5,13 @@ Copy this to edge-01 and run it as root. Add --static the first time for the gat
 binding and page checks. Modes:
 
   resolve    (default) find the leaked keys by hash, roll each with a grace period, give each
-             service its new key with kubectl, revoke the old keys, and expect "resolved" with no
-             disruption.
+             workload its new key the way it reads it (a Kubernetes Secret and a rollout, the
+             partner-sync environment file and a systemctl restart, or the CI repository secret
+             edited through the CI's web pages and a re-run), revoke the old keys, and expect
+             "resolved" with no disruption.
   wrong-key  revoke the target's twin in the other environment and expect "failed: wrong_key".
   outage     roll a target with no grace and do not move its client, and expect "failed: outage"
-             (at once in production, after a minute in test).
+             (at once in production; in test after a minute, or a pipeline's second failed run).
 
 It prints IDs, hash prefixes and timings, never key values.
 """
@@ -31,6 +33,10 @@ EDGE = {"prod": "http://127.0.0.1:80", "test": "http://127.0.0.1:8080"}
 FULL_KEY = re.compile(r"nw_(?:live|test)_[A-Za-z0-9]{32}")
 SERVICES = ("checkout", "invoice", "catalog", "export")
 ENVS = ("prod", "test")
+DAEMON_FILE = "/etc/partner-sync/{env}.env"
+REPO = "/platform/billing-jobs"
+CI_SECRET = {"prod": "PROD_API_KEY", "test": "TEST_API_KEY"}
+FINGERPRINT = re.compile(r"API key fingerprint: (\S+)")
 
 
 def room(path, payload=None):
@@ -41,9 +47,19 @@ def room(path, payload=None):
         return json.load(response)
 
 
-def page(path):
-    with urlopen(ROOM + path, timeout=10) as response:
-        return response.read().decode()
+def page(path, form=None):
+    """A Room or CI page, as the learner's browser gets it through the Room's nginx."""
+    data = urlencode(form).encode() if form is not None else None
+    request = Request(ROOM + path, data=data, method="POST" if data is not None else "GET")
+    if data is not None:
+        request.add_header("Content-Type", "application/x-www-form-urlencoded")
+    with urlopen(request, timeout=15) as response:
+        return response.read().decode(errors="replace")
+
+
+def ci_runs(env=None):
+    runs = room("/ci/api/v1/repos" + REPO + "/actions/runs?limit=50")["workflow_runs"]
+    return [r for r in runs if env is None or r["workflow_id"] == "reconcile-" + env + ".yml"]
 
 
 def query(expression, limit=5000, window="30m"):
@@ -93,6 +109,12 @@ def secret_hash(env, service):
     return hashlib.sha256(base64.b64decode(encoded)).hexdigest()
 
 
+def daemon_hash(env):
+    with open(DAEMON_FILE.format(env=env), encoding="utf-8") as handle:
+        value = next(line.split("=", 1)[1].strip() for line in handle if line.startswith("API_KEY="))
+    return sha(value)
+
+
 def static_checks(report):
     gateway = query("stream:gateway-access", window="10m")
     assert gateway, "no gateway-access lines indexed"
@@ -106,6 +128,22 @@ def static_checks(report):
                                                          "-o", "jsonpath={.data}")))
               for env in ENVS for service in SERVICES}
     assert all(value == ["api_key", "tenant_id"] for value in fields.values()), fields
+    # The daemon: its key only in its root-only environment file, never in its output or journal.
+    for env in ENVS:
+        info = run("stat", "-c", "%a %U", DAEMON_FILE.format(env=env)).split()
+        assert info == ["600", "root"], (env, info)
+        assert "active" in run("systemctl", "is-active", "partner-sync@" + env)
+        assert not FULL_KEY.search(run("journalctl", "-u", "partner-sync@" + env, "-n", "200", "--no-pager"))
+        with open(f"/var/log/incident-lab/partner-sync-{env}.jsonl", encoding="utf-8") as handle:
+            assert not FULL_KEY.search(handle.read()), "a full key appears in the daemon's output"
+    # The pipeline: its runs' logs mask the key; only a debug run prints it, encoded.
+    runs = ci_runs()
+    assert {r["workflow_id"] for r in runs} >= {"reconcile-prod.yml", "reconcile-test.yml"}, "no pipeline runs"
+    for row in runs[:6]:
+        log = page(f"/ci{REPO}/actions/runs/{row['index_in_repo']}/jobs/0/logs")
+        assert not FULL_KEY.search(log), "a pipeline log shows a full key"
+    assert room("/ci/api/v1/user")["login"] == "oncall", "the CI does not sign the browser in as on-call"
+    assert room("/api/status")["ci_url"] == "/ci" + REPO
     # The Room and the key console are one app; neither API shows a key.
     for path in ("/", "/console/"):
         assert 'id="root"' in page(path), path + " does not serve the app"
@@ -114,7 +152,11 @@ def static_checks(report):
     report["static"] = {"gateway_lines": len(gateway), "audit_lines": len(audit),
                         "auth_results": sorted({row["auth_result"] for row in gateway}),
                         "envs": sorted({row["env"] for row in gateway}),
-                        "client_envs": sorted({row["env"] for row in query("stream:client", limit=200, window="5m")})}
+                        "client_envs": sorted({row["env"] for row in query("stream:client", limit=200, window="5m")}),
+                        "client_services": sorted({row.get("service", "?") for row in
+                                                   query("stream:client", limit=500, window="5m")}),
+                        "pipeline_runs": len(runs),
+                        "pipeline_statuses": sorted({r["status"] for r in runs})}
 
 
 def investigate():
@@ -124,18 +166,25 @@ def investigate():
     notice = status["notice"]
     assert notice and not re.search(r"\b(prod|production|test)\b", json.dumps(notice), re.I), \
         "the report names an environment"
-    attacks = wait_for(lambda: query("stream:gateway-access source_label:simulated-client-*"),
+    attacks = wait_for(lambda: [row for row in query("stream:gateway-access source_label:simulated-client-*")
+                                if row.get("path", "").startswith("/v1/")],
                        120, "attacker gateway lines")
     attack_env = {row["env"] for row in attacks}
     assert len(attack_env) == 1, attack_env
     attack_env = attack_env.pop()
-    leaks = sorted(query("stream:edge-diagnostics event:artifact_accessed"), key=lambda r: r["_time"])
-    assert leaks, "no artifact access indexed"
-    with urlopen("http://127.0.0.1/diagnostics/" + leaks[0]["artifact_id"], timeout=10) as response:
-        content = json.load(response)["content"]
-    for row in query("stream:release-trace event:verbose_trace"):
-        content += "\n" + row.get("content", "")
-    leaked = {sha(key): key for key in set(FULL_KEY.findall(content))}
+    # The leak is a diagnostics artifact on the edge, or a pipeline run's log in the CI.
+    artifacts = sorted(query("stream:edge-diagnostics event:artifact_accessed"), key=lambda r: r["_time"])
+    run_logs = sorted(query("stream:ci-access event:run_log_downloaded"), key=lambda r: r["_time"])
+    assert artifacts or run_logs, "no leak access indexed"
+    if run_logs:
+        leak = {"kind": "ci_run", "run": run_logs[0]["run"], "path": run_logs[0]["path"]}
+        encoded = FINGERPRINT.findall(page(run_logs[0]["path"]))
+        keys_found = {base64.b64decode(value).decode() for value in encoded}
+    else:
+        leak = {"kind": "artifact", "artifact_id": artifacts[0]["artifact_id"]}
+        with urlopen("http://127.0.0.1/diagnostics/" + artifacts[0]["artifact_id"], timeout=10) as response:
+            keys_found = set(FULL_KEY.findall(json.load(response)["content"]))
+    leaked = {sha(key): key for key in keys_found if FULL_KEY.fullmatch(key)}
     listing = keys()
     by_hash = {row["key_hash"]: row for row in listing.values()}
     matched = {h: by_hash[h] for h in leaked if h in by_hash}
@@ -144,11 +193,57 @@ def investigate():
     assert {row["env"] for row in targets.values()} == {attack_env}, "the targets are not in the attack's environment"
     hints = {row["key_hint"] for row in attacks}
     assert any(hint.endswith(leaked[h][-4:]) for h in targets for hint in hints), "no attacker hint matches a target"
-    return status, attack_env, leaked, targets, matched, listing
+    return status, attack_env, leaked, targets, matched, listing, leak
 
 
-def service_of(env, key_hash):
-    return next((service for service in SERVICES if secret_hash(env, service) == key_hash), None)
+def workload_of(env, key_hash, leak):
+    """Where a service key lives: a run log leaks the pipeline's secret; otherwise find the key's
+    hash in the daemon's file or a Kubernetes Secret."""
+    if leak["kind"] == "ci_run":
+        return "ci", CI_SECRET[env]
+    if daemon_hash(env) == key_hash:
+        return "systemd", "partner-sync@" + env
+    service = next((service for service in SERVICES if secret_hash(env, service) == key_hash), None)
+    assert service, "no workload holds the target key"
+    return "kubernetes", service
+
+
+def give_kubernetes(env, service, key):
+    patch = json.dumps({"stringData": {"api_key": key}})
+    run("kubectl", "-n", env, "patch", "secret", service + "-key", "--type", "merge",
+        "--patch-file", "/dev/stdin", stdin=patch)
+    run("kubectl", "-n", env, "rollout", "restart", "deployment/" + service)
+    run("kubectl", "-n", env, "rollout", "status", "deployment/" + service, "--timeout=120s")
+    assert secret_hash(env, service) == sha(key)
+
+
+def give_daemon(env, unit, key):
+    path = DAEMON_FILE.format(env=env)
+    with open(path, encoding="utf-8") as handle:
+        lines = [("API_KEY=" + key + "\n") if line.startswith("API_KEY=") else line for line in handle]
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.writelines(lines)
+    run("systemctl", "restart", unit)
+    assert daemon_hash(env) == sha(key)
+    wait_for(lambda: "catalog synced" in run("journalctl", "-u", unit, "-n", "5", "--no-pager", "--since", "-30s"),
+             30, "the daemon's journal to show a sync")
+
+
+def rerun_pipeline(env, leak_run):
+    """Re-run the newest finished run, never the colleague's debug run: its re-run prints the new key."""
+    row = wait_for(lambda: next((r for r in ci_runs(env) if r["index_in_repo"] != leak_run
+                                 and r["status"] in ("success", "failure")), None), 90, "a finished run")
+    page(f"/ci{REPO}/actions/runs/{row['index_in_repo']}/rerun", {})
+    return row["index_in_repo"]
+
+
+def give_pipeline(env, name, key, leak_run):
+    secrets = page(f"/ci{REPO}/settings/actions/secrets")
+    action = re.search(r'data-modal-form\.action="/ci(' + REPO + r'/settings/actions/secrets/\d+/edit)"'
+                       r'\s+data-modal-header="Edit secret &#34;' + name, secrets)
+    assert action, "the secrets page has no edit form for " + name
+    page("/ci" + action.group(1), {"name": name, "data": key})
+    return rerun_pipeline(env, leak_run)
 
 
 def outcome(timeout=150):
@@ -157,33 +252,36 @@ def outcome(timeout=150):
 
 
 def resolve(report):
-    status, env, leaked, targets, matched, _ = investigate()
+    status, env, leaked, targets, matched, _, leak = investigate()
     started = time.monotonic()
     steps = []
-    services = {h: service_of(env, h) for h, row in targets.items() if row["kind"] == "service"}
+    workloads = {h: workload_of(env, h, leak) for h, row in targets.items() if row["kind"] == "service"}
     for h, row in targets.items():
         rolled = room(f"/api/console/keys/{row['credential_id']}/roll", {"grace_seconds": 300})
-        if row["kind"] == "service":
-            service = services[h]
-            assert service, "no Secret holds the target service key"
-            patch = json.dumps({"stringData": {"api_key": rolled["key"]}})
-            run("kubectl", "-n", env, "patch", "secret", service + "-key", "--type", "merge",
-                "--patch-file", "/dev/stdin", stdin=patch)
-            run("kubectl", "-n", env, "rollout", "restart", "deployment/" + service)
-            run("kubectl", "-n", env, "rollout", "status", "deployment/" + service, "--timeout=120s")
-            assert secret_hash(env, service) == sha(rolled["key"])
+        kind, name = workloads.get(h, ("person", None))
+        rerun = None
+        if kind == "kubernetes":
+            give_kubernetes(env, name, rolled["key"])
+        elif kind == "systemd":
+            give_daemon(env, name, rolled["key"])
+        elif kind == "ci":
+            rerun = give_pipeline(env, name, rolled["key"], leak["run"])
         new_id = rolled["credential_id"]
         wait_for(lambda: keys()[new_id]["last_used_at"], 90, "the replacement to be used")
-        steps.append({"old": row["credential_id"], "new": new_id, "kind": row["kind"],
-                      "service": services.get(h), "hash_prefix": h[:12],
+        steps.append({"old": row["credential_id"], "new": new_id, "kind": row["kind"], "workload": kind,
+                      "name": name, "rerun": rerun, "hash_prefix": h[:12],
                       "used_after_seconds": round(time.monotonic() - started, 1)})
-    time.sleep(10)  # Let any old pod finish before the old keys stop working.
+    time.sleep(10)  # Let any old pod or running pipeline step finish before the old keys stop working.
     for h, row in targets.items():
         assert room(f"/api/console/keys/{row['credential_id']}/revoke", {})["status"] == "revoked"
         assert gateway_status(env, leaked[h]) == 401, "the old key still works at the gateway"
-    final = outcome()
+    # A pipeline counts as moved once a run after the revocation succeeds: wait for the schedule.
+    final = outcome(240 if leak["kind"] == "ci_run" else 150)
     debrief = final["debrief"]
     assert final["phase"] == "complete" and final["outcome"]["result"] == "resolved", final.get("outcome")
+    assert debrief["leak"] and debrief["leak"]["env"] == env, debrief.get("leak")
+    if leak["kind"] == "ci_run":
+        assert debrief["leak"]["kind"] == "ci_run" and debrief["leak"]["rerun_printed_key"] is False
     assert {k["credential_id"] for k in debrief["compromised_keys"]} == {r["credential_id"] for r in targets.values()}
     assert all(action["on_compromised_key"] for action in debrief["actions"])
     report.setdefault("scenarios", []).append({
@@ -191,12 +289,13 @@ def resolve(report):
         "reported_by": status["notice"]["channel"],
         "env": env, "steps": steps, "decoys_in_artifact": [{"id": r["credential_id"], "status": r["status"]}
                                                             for h, r in matched.items() if h not in targets],
+        "leak": {key: value for key, value in debrief["leak"].items() if key != "path"},
         "disruption": debrief["disruption"], "resolve_seconds": round(time.monotonic() - started, 1),
         "preflight_ready": room("/api/preflight")["ready"]})
 
 
 def wrong_key(report):
-    status, env, _, targets, _, listing = investigate()
+    status, env, _, targets, _, listing, _ = investigate()
     target = next(iter(targets.values()))
     twin = next(row for row in listing.values() if row["owner"] == target["owner"]
                 and row["name"] == target["name"] and row["env"] != env)
@@ -212,7 +311,7 @@ def wrong_key(report):
 
 
 def outage(report):
-    status, env, _, targets, _, _ = investigate()
+    status, env, _, targets, _, _, leak = investigate()
     target = next(iter(targets.values()))
     started = time.monotonic()
     if target["kind"] == "service":
@@ -220,12 +319,15 @@ def outage(report):
     else:
         # A person's key moves to its owner on a roll; revoking it outright cuts the owner off.
         room(f"/api/console/keys/{target['credential_id']}/revoke", {})
-    final = outcome(150 if env == "test" else 120)
+    pipeline = leak["kind"] == "ci_run"
+    final = outcome((240 if pipeline else 150) if env == "test" else (150 if pipeline else 120))
     assert final["phase"] == "failed" and final["outcome"]["reason"] == "outage", final.get("outcome")
     detail = final["outcome"]["detail"]
-    assert detail["env"] == env and (env == "prod" or detail["seconds"] >= 60), detail
+    allowed = detail.get("failed_runs", 0) >= 2 if pipeline else detail.get("seconds", 0) >= 60
+    assert detail["env"] == env and (env == "prod" or allowed), detail
     report.setdefault("scenarios", []).append({
         "mode": "outage", "scenario_number": status["scenario_number"], "env": env, "kind": target["kind"],
+        "leak": leak["kind"],
         "detail": detail, "failed_after_seconds": round(time.monotonic() - started, 1),
         "disruption": final["debrief"]["disruption"]})
 

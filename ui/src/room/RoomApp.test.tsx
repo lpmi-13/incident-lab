@@ -28,7 +28,7 @@ function status(overrides: Partial<RoomStatus>): RoomStatus {
         logs_ready: true, notice: NOTICES.email,
         lead: {instruction: 'Compare successful credit approvals and check the amount.',
                query: 'stream:platform-audit event:credit_approved outcome:success'},
-        rules: RULES, session_notice: 'Free-tier sessions may end after 20 minutes.',
+        rules: RULES, ci_url: '/ci/platform/billing-jobs', session_notice: 'Free-tier sessions may end after 20 minutes.',
         verification: {passed: false, facts: ['an exposed key is still accepted']},
         ...overrides,
     }
@@ -39,14 +39,16 @@ const DEBRIEF: Debrief = {
         credential_id: 'cred_' + '2'.repeat(16), owner: 'Quinn Patel', name: 'on-call 2', env: 'test',
         action: 'revoked', at: '2026-12-15T10:42:00.000Z'}},
     template: 'release_trace', seed: 'ab'.repeat(32), env: 'prod',
-    compromised_keys: [{credential_id: 'cred_' + '1'.repeat(16), owner: 'Quinn Patel', name: 'on-call 2',
-                        env: 'prod', kind: 'human'}],
+    compromised_keys: [{credential_id: 'cred_' + '1'.repeat(16), owner: 'billing-reconcile pipeline',
+                        name: 'billing-reconcile primary', env: 'prod', kind: 'service'}],
     actions: [{credential_id: 'cred_' + '2'.repeat(16), owner: 'Quinn Patel', name: 'on-call 2', env: 'test',
                kind: 'human', at: '2026-12-15T10:42:00.000Z', action: 'revoked', grace_seconds: null,
                on_compromised_key: false}],
     disruption: [], incident_at: '2026-12-15T10:30:00.000Z', finished_at: '2026-12-15T10:42:05.000Z',
-    attack_requests: 7, artifact_id: 'trace_0123456789',
-    evidence: {action: 'evt-action', leak: 'evt-leak', privilege: ['evt-grant'], trace: 'evt-trace'},
+    attack_requests: 7, artifact_id: null,
+    leak: {kind: 'ci_run', env: 'prod', run: 3, workflow: 'Billing reconcile (prod)', step: 'Check credentials',
+           by: 'Quinn Patel', path: '/ci/platform/billing-jobs/actions/runs/3', rerun_printed_key: false},
+    evidence: {action: 'evt-action', leak: 'evt-leak', privilege: ['evt-grant']},
     simulated_source: 'All attacker traffic and addresses were simulated inside this playground.',
 }
 
@@ -140,7 +142,7 @@ describe('room', () => {
 
     it('shows service health and hints one at a time', async () => {
         render(<RoomApp/>)
-        expect(await screen.findByText('Service clients')).toBeInTheDocument()
+        expect(await screen.findByText('Services and pipeline')).toBeInTheDocument()
         expect(screen.getByText(', failing')).toBeInTheDocument()
         fireEvent.click(screen.getByRole('button', {name: 'Get a hint (1 of 3)'}))
         expect(await screen.findByText('Hint number 1')).toBeInTheDocument()
@@ -172,10 +174,75 @@ describe('room', () => {
         expect(reason.textContent).toMatch(/^You revoked Quinn Patel's key \u201con-call 2\u201d in test at .+\. It was not exposed\.$/)
         expect(screen.getByText('A key that was not exposed was revoked.')).toBeInTheDocument()
         expect(screen.getByText('Not exposed')).toBeInTheDocument()
-        expect(screen.getByText(/verbose trace \(trace_0123456789\) printed full keys/)).toBeInTheDocument()
+        expect(screen.getByText(/run 3 printed its key base64-encoded/)).toBeInTheDocument()
         expect(screen.getByText(/approve a \$2,000\.00 credit on North Quay's account\./)).toBeInTheDocument()
         expect(screen.getByText('evt-grant')).toBeInTheDocument()
         expect(screen.getByText('No client lost access.')).toBeInTheDocument()
+    })
+
+    it('says where the key leaked and what is left of it', async () => {
+        current = status({phase: 'complete', outcome: {result: 'resolved', reason: null, detail: null},
+                          debrief: {...DEBRIEF, outcome: {result: 'resolved', reason: null, detail: null}},
+                          verification: undefined})
+        const first = render(<RoomApp/>)
+        expect(await screen.findByRole('heading', {name: 'Where the key leaked'})).toBeInTheDocument()
+        expect(screen.getByText(/The log of run 3 of \u201cBilling reconcile \(prod\)\u201d still shows the old key/))
+            .toBeInTheDocument()
+        expect(screen.getByText(/its \u201cCheck credentials\u201d step/)).toBeInTheDocument()
+        expect(screen.getByRole('link', {name: 'Open run 3 in CI'}))
+            .toHaveAttribute('href', '/ci/platform/billing-jobs/actions/runs/3')
+        expect(screen.queryByText(/shows the new key too/)).not.toBeInTheDocument()
+        first.unmount()
+        const rerun = {...DEBRIEF.leak!, rerun_printed_key: true}
+        current = status({phase: 'complete', outcome: {result: 'resolved', reason: null, detail: null},
+                          debrief: {...DEBRIEF, outcome: {result: 'resolved', reason: null, detail: null}, leak: rerun},
+                          verification: undefined})
+        const second = render(<RoomApp/>)
+        expect(await screen.findByText(/Run 3 was run again after the key changed, so its log now shows the new key too\./))
+            .toBeInTheDocument()
+        second.unmount()
+        const capture = {kind: 'capture' as const, env: 'prod' as const, artifact_id: 'capture_0123456789',
+                         path: '/diagnostics/capture_0123456789'}
+        current = status({phase: 'complete', outcome: {result: 'resolved', reason: null, detail: null},
+                          debrief: {...DEBRIEF, template: 'support_export', artifact_id: 'capture_0123456789',
+                                    outcome: {result: 'resolved', reason: null, detail: null}, leak: capture},
+                          verification: undefined})
+        render(<RoomApp/>)
+        expect(await screen.findByText(/The diagnostic capture is still served at \/diagnostics\/capture_0123456789/))
+            .toBeInTheDocument()
+        expect(screen.getByText(/partner-sync daemon's requests/)).toBeInTheDocument()
+        expect(screen.queryByRole('link', {name: /in CI/})).not.toBeInTheDocument()
+    })
+
+    it('counts a pipeline outage in rejected runs', async () => {
+        const outcome = {result: 'failed' as const, reason: 'outage' as const,
+                         detail: {client: 'billing-reconcile pipeline', env: 'prod' as const, failed_runs: 1, runs: [4]}}
+        current = status({phase: 'failed', outcome, verification: undefined,
+                          debrief: {...DEBRIEF, outcome, disruption: [outcome.detail]}})
+        render(<RoomApp/>)
+        expect(await screen.findByRole('heading', {name: 'Failed: a client lost access'})).toBeInTheDocument()
+        expect(screen.getAllByText('The billing-reconcile pipeline in production had 1 run rejected for its key.').length)
+            .toBeGreaterThan(0)
+    })
+
+    it('guides each kind of workload and links to the CI', async () => {
+        const first = render(<RoomApp/>)
+        const guide = (await screen.findByRole('heading', {name: 'Working the incident'})).closest('section')!
+        expect(guide.textContent).toContain('note whether that copy is still there for others to read')
+        expect([...guide.querySelectorAll('dt')].map((term) => term.textContent))
+            .toEqual(['A Kubernetes service', 'A service on edge-01', 'A CI pipeline'])
+        for (const command of ['systemctl cat SERVICE@ENV', 'sudoedit FILE', 'sudo systemctl restart SERVICE@ENV',
+                               'kubectl -n ENV rollout restart deployment/SERVICE']) {
+            expect(within(guide).getByDisplayValue(command)).toBeInTheDocument()
+        }
+        expect(within(guide).getByRole('link', {name: 'CI'})).toHaveAttribute('href', '/ci/platform/billing-jobs')
+        expect(screen.getByRole('link', {name: /Pipelines, their runs and secrets/})).toHaveAttribute('href', '/ci/platform/billing-jobs')
+        first.unmount()
+        current = status({ci_url: null})
+        render(<RoomApp/>)
+        await screen.findByRole('heading', {name: 'Working the incident'})
+        expect(screen.queryByRole('link', {name: /Pipelines, their runs and secrets/})).not.toBeInTheDocument()
+        expect(screen.queryByRole('link', {name: 'CI'})).not.toBeInTheDocument()
     })
 
     it('starts a new scenario and clears the hints', async () => {

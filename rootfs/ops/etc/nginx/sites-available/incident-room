@@ -5,6 +5,25 @@ server {
         return 302 /select/vmui/;
     }
     location /select/ { proxy_pass http://127.0.0.1:9428; }
+    # Platform CI (Forgejo). Whoever reaches the Room is the on-call engineer there. nginx sets the
+    # sign-in header itself, replacing any a client sends, and Forgejo trusts it only from here.
+    location = /ci {
+        absolute_redirect off;
+        return 302 /ci/;
+    }
+    location /ci/ {
+        proxy_pass http://127.0.0.1:3000/;
+        proxy_set_header Host $host;
+        proxy_set_header X-WEBAUTH-USER oncall;
+        client_max_body_size 1m;
+        # Forgejo's links use its internal root URL; keep redirects on this host.
+        absolute_redirect off;
+        proxy_redirect http://ops-01:8080/ci/ /ci/;
+        proxy_set_header Accept-Encoding "";
+        sub_filter_types application/json;
+        sub_filter_once off;
+        sub_filter 'http://ops-01:8080/ci/' '/ci/';
+    }
     location / {
         proxy_pass http://127.0.0.1:8081;
         proxy_set_header Host $host;

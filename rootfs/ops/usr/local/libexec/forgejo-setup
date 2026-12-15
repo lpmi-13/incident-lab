@@ -1,0 +1,24 @@
+#!/bin/bash
+# Runs as root before Forgejo starts: its private keys, its database, the site admin the
+# controller acts as, and the edge-01 runner's registration. Every step is idempotent.
+set -euo pipefail
+. /etc/incident-lab/ci.env
+W=/var/lib/forgejo
+forgejo_as() {
+    runuser -u forgejo -- env HOME="$W" USER=forgejo \
+        /usr/local/bin/forgejo --config /etc/forgejo/app.ini --work-path "$W" "$@"
+}
+install -d -o forgejo -g forgejo -m 0750 "$W" "$W/data" "$W/log"
+for name in secret_key:SECRET_KEY internal_token:INTERNAL_TOKEN jwt_secret:JWT_SECRET; do
+    file="$W/${name%%:*}"
+    if [ ! -s "$file" ]; then
+        (umask 077; /usr/local/bin/forgejo generate secret "${name#*:}" >"$file")
+        chown forgejo:forgejo "$file"
+    fi
+done
+forgejo_as migrate >/dev/null
+if ! forgejo_as admin user list --admin | awk 'NR > 1 {print $2}' | grep -qx lab-admin; then
+    forgejo_as admin user create --admin --username lab-admin --email lab-admin@ci.invalid \
+        --random-password --must-change-password=false >/dev/null
+fi
+forgejo_as forgejo-cli actions register --name edge-01 --labels edge --secret "$CI_RUNNER_SECRET" >/dev/null

@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Run one scenario through local built images, the Nginx gateway's two listeners, the Room
-and the key console.
+"""Run one scenario through local built images, the Nginx gateway's two listeners, the Room,
+the key console and the platform CI.
 
-Pass --env test to put the first incident in the test environment (port 8080 listener).
+Pass --env test to put the first incident in the test environment (port 8080 listener), and
+--template to choose it: support_export (the partner-sync daemon on edge-01) or release_trace
+(the pipeline in Forgejo). The worker bundle's Kubernetes services need the live cluster.
 
-This uses host networking for the five application processes; it does not emulate k3s or VM
-resource limits. It starts only disposable Docker containers and stops them in a finally block.
+This runs the application processes in containers on one Docker network; it does not emulate
+k3s, systemd or VM resource limits. A small stand-in plays systemctl for the daemon. It starts
+only disposable Docker containers and stops them in a finally block.
 """
 
 import argparse
+import base64
 import hashlib
 import json
+import re
 import subprocess
 import time
 import uuid
@@ -18,6 +23,7 @@ from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import psycopg
@@ -81,8 +87,11 @@ def check_gateway_log(state):
              docker("exec", PREFIX + "edge", "cat", "/var/log/nginx/access.log").splitlines()]
     target = next(c for c in state["credentials"] if c["credential_id"] == state["target_ids"][0])
     hint = PREFIX_BY_ENV[state["env"]] + "..." + target["secret"][-4:]
-    attack = [line for line in lines if line["source_label"] == state["source_label"]]
+    attacker = [line for line in lines if line["source_label"] == state["source_label"]]
+    attack = [line for line in attacker if line["path"].startswith("/v1/")]
     assert attack and all(line["key_hint"] == hint for line in attack), attack[:2]
+    if state.get("artifact_id"):  # The attacker's download of the leak, under the same label.
+        assert any(line["path"] == "/diagnostics/" + state["artifact_id"] for line in attacker)
     # The attacker used the incident's own environment listener.
     assert {line["env"] for line in attack} == {state["env"]}
     assert any(line["key_hint"] == hint and line["auth_result"] == "REVOKED" for line in lines)
@@ -100,11 +109,93 @@ def check_gateway_log(state):
     assert '"credential_id"' not in app_output
 
 
+ROOM = "http://127.0.0.1:58081"
+
+
+def wait_until(check, seconds, what):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        result = check()
+        if result:
+            return result
+        time.sleep(1)
+    raise RuntimeError(what)
+
+
+def console_row(credential_id):
+    return get(ROOM + "/api/console/keys/" + credential_id)[1]["key"]
+
+
+def ci_page(path, method="GET", form=None):
+    """A page of the CI through the Room's nginx, as the learner's browser sees it."""
+    data = urlencode(form).encode() if form is not None else None
+    request = Request(ROOM + "/ci" + path, data=data, method=method)
+    if data:
+        request.add_header("Content-Type", "application/x-www-form-urlencoded")
+    with urlopen(request, timeout=10) as response:
+        return response.read().decode(errors="replace")
+
+
+def ci_runs(env):
+    runs = get(ROOM + "/ci/api/v1/repos/platform/billing-jobs/actions/runs?limit=50")[1]["workflow_runs"]
+    return [r for r in runs if r["workflow_id"] == "reconcile-" + env + ".yml"]
+
+
+def rerun_latest(env, leak_run):
+    """The learner's re-run: the newest finished run, never the colleague's debug run, whose
+    re-run would print the new key."""
+    run = wait_until(lambda: next((r for r in ci_runs(env) if r["index_in_repo"] != leak_run
+                                   and r["status"] in ("success", "failure")), None),
+                     60, "no finished run to re-run")
+    ci_page(f"/platform/billing-jobs/actions/runs/{run['index_in_repo']}/rerun", "POST", {})
+    return run["index_in_repo"]
+
+
+def remediate_daemon(state, record, env):
+    """Edit the daemon's environment file on edge-01, restart it and read its journal."""
+    rolled = get(ROOM + "/api/console/keys/" + record["credential_id"] + "/roll", method="POST",
+                 payload={"grace_seconds": 300})[1]
+    unit = "partner-sync@" + env
+    unit_text = docker("exec", PREFIX + "edge", "cat", "/etc/systemd/system/partner-sync@.service")
+    path = re.search(r"EnvironmentFile=(\S+)", unit_text).group(1).replace("%i", env)
+    docker("exec", PREFIX + "edge", "sed", "-i", f"s|^API_KEY=.*|API_KEY={rolled['key']}|", path)
+    docker("exec", PREFIX + "edge", "systemctl", "restart", unit)
+    wait_until(lambda: console_row(rolled["credential_id"])["last_used_at"], 20,
+               "the restarted daemon did not use its new key")
+    journal = docker("exec", PREFIX + "edge", "cat", f"/var/log/partner-sync-{env}.journal")
+    assert "catalog synced" in journal and rolled["key"] not in journal
+    return rolled
+
+
+def remediate_pipeline(state, record, env):
+    """Decode the key from the public run log, roll it, edit the repository secret in the CI's
+    web UI and re-run a scheduled run, as the learner would."""
+    leak = state["leak"]
+    log = ci_page(f"/platform/billing-jobs/actions/runs/{leak['run']}/jobs/0/attempt/1/logs")
+    encoded = re.search(r"API key fingerprint: (\S+)", log).group(1)
+    leaked = base64.b64decode(encoded).decode()
+    assert hashlib.sha256(leaked.encode()).hexdigest() == record["key_hash"] and leaked not in log
+    rolled = get(ROOM + "/api/console/keys/" + record["credential_id"] + "/roll", method="POST",
+                 payload={"grace_seconds": 300})[1]
+    secrets_page = ci_page("/platform/billing-jobs/settings/actions/secrets")
+    name = {"prod": "PROD_API_KEY", "test": "TEST_API_KEY"}[env]
+    action = re.search(r'data-modal-form\.action="/ci(/platform/billing-jobs/settings/actions/secrets/\d+/edit)"'
+                       r'\s+data-modal-header="Edit secret &#34;' + name, secrets_page).group(1)
+    ci_page(action, "POST", {"name": name, "data": rolled["key"]})
+    rerun_latest(env, leak["run"])
+    wait_until(lambda: console_row(rolled["credential_id"])["last_used_at"], 60,
+               "the pipeline's re-run did not use its new key")
+    return rolled
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--env", choices=("prod", "test"), default="prod",
                         help="environment of the first incident")
-    target_env = parser.parse_args().env
+    parser.add_argument("--template", choices=("support_export", "release_trace"), default="support_export",
+                        help="the first incident's scenario")
+    args = parser.parse_args()
+    target_env, template = args.env, args.template
     dsn = "postgresql://postgres:labtest@127.0.0.1:55433/labtest"
     test_dsn = "postgresql://postgres:labtest@127.0.0.1:55433/labtest_test"
     success = False
@@ -144,12 +235,19 @@ def main():
               "-p", "127.0.0.1:58080:80", "-p", "127.0.0.1:58088:8080", "--user", "root",
               "-e", "LAB_ADMIN_TOKEN=" + CREDS["admin_token"],
               "-e", "ARTIFACT_DIR=/tmp/cil-diagnostics",
+              "-v", str(ROOT / "e2e/systemctl-shim.sh") + ":/usr/local/bin/systemctl:ro",
               "--entrypoint", "/bin/bash",
               "ghcr.io/lpmi-13/incident-lab-edge-rootfs:dev", "-lc", edge_command)
         wait_for("http://127.0.0.1:58080/healthz")
         wait_for("http://127.0.0.1:58088/healthz")
+        # Forgejo starts first: the controller's first provisioning recreates its repository.
         ops_command = ("export PYTHONPATH=/opt/incident-lab; "
                        "victoria-logs-prod -storageDataPath=/tmp/cil-vl >/tmp/cil-vl.log 2>&1 & "
+                       "/usr/local/libexec/forgejo-setup && "
+                       "(cd /var/lib/forgejo && runuser -u forgejo -- env HOME=/var/lib/forgejo USER=forgejo "
+                       "forgejo web --config /etc/forgejo/app.ini --work-path /var/lib/forgejo "
+                       ">/tmp/cil-forgejo.log 2>&1 &) && "
+                       "until curl -fsS -o /dev/null http://127.0.0.1:3000/api/healthz; do sleep 0.5; done; "
                        "python3 -m lab.controller >/tmp/cil-controller.log 2>&1 & "
                        "exec nginx -g 'daemon off;'")
         start("ops", "--network", NETWORK, "--network-alias", "ops-01",
@@ -157,7 +255,7 @@ def main():
               "-e", "APP_URL=http://app-01:30080", "-e", "AUTH_URL=http://app-01:30081",
               "-e", "EDGE_URL=http://edge-01",
               "-e", "TEST_APP_URL=http://app-01:30082", "-e", "TEST_EDGE_URL=http://edge-01:8080",
-              "-e", "TARGET_ENV=" + target_env,
+              "-e", "TARGET_ENV=" + target_env, "-e", "TEMPLATE=" + template,
               "-e", "DIAGNOSTICS_URL=http://edge-01:8090",
               "-e", "LAB_ADMIN_TOKEN=" + CREDS["admin_token"], "-e", "KUBECONFIG=",
               "-e", "LOG_URL=", "-e", "LOG_STORAGE_PATH=", "-e", "MANIFEST_DIR=",
@@ -165,8 +263,20 @@ def main():
               "-e", "BASELINE_SECONDS=0", "-e", "STABLE_SECONDS=2",
               "--entrypoint", "/bin/bash",
               "ghcr.io/lpmi-13/incident-lab-ops-rootfs:dev", "-lc", ops_command)
-        wait_for("http://127.0.0.1:58081/healthz")
-        assert get("http://127.0.0.1:58081/api/preflight")[1]["ready"]
+        wait_for("http://127.0.0.1:58081/healthz", seconds=90)
+        # The runner on edge-01 registers with Forgejo on ops-01 using the secret both images hold.
+        docker("exec", "-d", PREFIX + "edge", "/bin/bash", "-c",
+               ". /etc/incident-lab/ci-runner.env && cd /var/lib/forgejo-runner && "
+               "runuser -u ci-runner -- forgejo-runner create-runner-file --instance http://ops-01:3000 "
+               "--secret \"$CI_RUNNER_SECRET\" --name edge-01 >/dev/null && "
+               "exec runuser -u ci-runner -- forgejo-runner daemon --config /etc/forgejo-runner/config.yml "
+               ">/tmp/cil-runner.log 2>&1")
+        # The pipeline's setup runs and the daemon's syncs make every workload healthy.
+        wait_until(lambda: get(ROOM + "/api/preflight")[1]["ready"], 90, "preflight did not pass")
+        assert get(ROOM + "/api/status")[1]["ci_url"] == "/ci/platform/billing-jobs"
+        # nginx signs every browser in as the on-call engineer, whatever header it sends.
+        with urlopen(Request(ROOM + "/ci/api/v1/user", headers={"X-WEBAUTH-USER": "lab-admin"}), timeout=5) as response:
+            assert json.loads(response.read())["login"] == "oncall"
         with closing(HTTPConnection("127.0.0.1", 58081, timeout=5)) as connection:
             connection.request("GET", "/logs/")
             response = connection.getresponse()
@@ -175,7 +285,7 @@ def main():
         with urlopen("http://127.0.0.1:58081/logs/", timeout=5) as response:
             assert response.status == 200 and "vmui" in response.url
         get("http://127.0.0.1:58081/api/start", method="POST")
-        deadline = time.time() + 40
+        deadline = time.time() + 90
         while time.time() < deadline:
             status = get("http://127.0.0.1:58081/api/status")[1]
             if status["phase"] == "incident":
@@ -184,10 +294,13 @@ def main():
         else:
             raise RuntimeError("incident did not start")
         state = json.loads(docker("exec", PREFIX + "ops", "cat", "/tmp/cil-private.json"))
-        assert state["env"] == target_env
+        assert state["env"] == target_env and state["template"] == template
         assert state["evidence"]["action"] and state["evidence"]["leak"]
-        # The diagnostics endpoint exists on the production listener only.
-        assert edge_status("/diagnostics/" + state["artifact_id"], env="test") == 404
+        if template == "support_export":
+            # The diagnostics endpoint exists on the production listener only.
+            assert edge_status("/diagnostics/" + state["artifact_id"], env="test") == 404
+        else:
+            assert state["leak"]["kind"] == "ci_run" and state["leak"]["env"] == target_env
         try:  # The evidence form is gone: the outcome comes from what the learner changes.
             get("http://127.0.0.1:58081/api/submit", method="POST", payload={})
             raise AssertionError("the evidence form still answers")
@@ -208,11 +321,15 @@ def main():
         record = next(row for row in listing["keys"]
                       if row["key_hash"] == hashlib.sha256(target["secret"].encode()).hexdigest())
         assert record["credential_id"] == target["credential_id"] and record["env"] == target_env
-        assert record["kind"] == "human" and record["status"] == "active"
+        assert record["kind"] == "service" and record["status"] == "active"
         key_path = "http://127.0.0.1:58081/api/console/keys/" + record["credential_id"]
-        rolled = get(key_path + "/roll", method="POST", payload={"grace_seconds": 300})[1]
+        remediate = remediate_daemon if template == "support_export" else remediate_pipeline
+        rolled = remediate(state, record, target_env)
         assert rolled["key"].startswith(PREFIX_BY_ENV[target_env]) and rolled["old_expires_at"]
         assert get(key_path + "/revoke", method="POST", payload={})[1]["status"] == "revoked"
+        if template == "release_trace":
+            # A run that starts after the old key stopped working proves the secret holds the new one.
+            rerun_latest(target_env, state["leak"]["run"])
         assert edge_status("/v1/whoami", rolled["key"], target_env) == 200
         # The other environment's gateway rejects the replacement.
         other = "prod" if target_env == "test" else "test"
@@ -220,19 +337,20 @@ def main():
         audit = get(key_path)[1]["events"]
         assert [e["actor_kind"] for e in audit if e["event"] in ("key_rolled", "key_revoked")] == \
             ["learner", "learner"]
-        deadline = time.time() + 15
+        deadline = time.time() + 60
         while time.time() < deadline:
             status = get("http://127.0.0.1:58081/api/status")[1]
             if status["phase"] in ("complete", "failed"):
                 break
             time.sleep(0.5)
         else:
-            raise RuntimeError("remediation did not pass")
+            raise RuntimeError("remediation did not pass: " + json.dumps(status.get("verification")))
         assert status["outcome"]["result"] == "resolved", status["outcome"]
         debrief = status["debrief"]
         assert [k["credential_id"] for k in debrief["compromised_keys"]] == state["target_ids"]
         assert sorted(a["action"] for a in debrief["actions"]) == ["revoked", "rolled"]
         assert all(a["on_compromised_key"] for a in debrief["actions"]) and debrief["disruption"] == []
+        assert debrief["leak"]["kind"] == ("capture" if template == "support_export" else "ci_run")
         # The evaluator never sends a key; this call, like a learner's check, logs the rejection.
         assert edge_status("/v1/whoami", target["secret"], target_env) == 401
         time.sleep(1)
@@ -245,10 +363,12 @@ def main():
                       for env in ("prod", "test")}
         for env, bystander in bystanders.items():
             assert edge_status("/v1/whoami", bystander["secret"], env) == 200
-        assert edge_status("/diagnostics/" + state["artifact_id"]) == 200
+        if state.get("artifact_id"):
+            assert edge_status("/diagnostics/" + state["artifact_id"]) == 200
+        daemon_file = docker("exec", PREFIX + "edge", "cat", "/etc/partner-sync/prod.env")
         status, queued = get("http://127.0.0.1:58081/api/scenarios", method="POST", payload={})
         assert status == 202 and queued["phase"] == "provisioning" and queued["scenario_number"] == 2
-        deadline = time.time() + 40
+        deadline = time.time() + 120
         while time.time() < deadline:
             status = get("http://127.0.0.1:58081/api/status")[1]
             if status["phase"] == "incident":
@@ -260,9 +380,15 @@ def main():
         assert fresh["seed"] != state["seed"] and fresh["scenario_number"] == 2
         for env, bystander in bystanders.items():
             assert edge_status("/v1/whoami", bystander["secret"], env) == 401
-        assert edge_status("/diagnostics/" + state["artifact_id"]) == 404
-        assert edge_status("/diagnostics/" + fresh["artifact_id"]) == 200
-        assert get("http://127.0.0.1:58081/api/preflight")[1]["ready"]
+        if state.get("artifact_id"):
+            assert edge_status("/diagnostics/" + state["artifact_id"]) == 404
+        if fresh.get("artifact_id"):
+            assert edge_status("/diagnostics/" + fresh["artifact_id"]) == 200
+        # The daemon has its new keys, and the pipeline's repository starts again from nothing.
+        assert docker("exec", PREFIX + "edge", "cat", "/etc/partner-sync/prod.env") != daemon_file
+        if fresh["template"] != "release_trace":
+            assert len(get(ROOM + "/ci/api/v1/repos/platform/billing-jobs/actions/runs")[1]["workflow_runs"]) <= 4
+        wait_until(lambda: get(ROOM + "/api/preflight")[1]["ready"], 90, "preflight failed after the reset")
         # Changing a key that was not exposed, here the target's twin in the other environment,
         # fails the run with a debrief that names it.
         fresh_target = next(c for c in fresh["credentials"] if c["credential_id"] == fresh["target_ids"][0])
@@ -281,15 +407,23 @@ def main():
         assert status["outcome"]["reason"] == "wrong_key"
         assert status["outcome"]["detail"]["credential_id"] == twin["credential_id"]
         assert status["debrief"]["actions"][0]["on_compromised_key"] is False
-        print("Local stack passed: Room, both gateway listeners and their redacted log, artifact, "
-              "real attack in " + target_env + ", key console roll and revoke, resolved debrief, and a new " +
-              fresh["env"] + " " + fresh["template"] + " scenario in place that fails on a wrong key")
+        print("Local stack passed: Room, both gateway listeners and their redacted log, the " + template +
+              " leak, real attack in " + target_env + ", key console roll and revoke, the " +
+              ("daemon's file and restart" if template == "support_export" else "pipeline's secret and re-run") +
+              ", resolved debrief, and a new " + fresh["env"] + " " + fresh["template"] +
+              " scenario in place that fails on a wrong key")
         success = True
     finally:
         if not success:
             for name in containers:
                 try:
                     print(name + " logs:\n" + docker("logs", "--tail", "12", name))
+                except RuntimeError:
+                    pass
+        if not success:
+            for path in ("/tmp/cil-controller.log", "/tmp/cil-forgejo.log"):
+                try:
+                    print(path + ":\n" + docker("exec", PREFIX + "ops", "tail", "-20", path))
                 except RuntimeError:
                     pass
         for name in reversed(containers):

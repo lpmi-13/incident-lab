@@ -1,0 +1,21 @@
+[Unit]
+Description=Partner catalog sync (%i)
+After=network-online.target nginx.service
+Wants=network-online.target
+# The controller writes the environment file when it installs a scenario.
+ConditionPathExists=/etc/partner-sync/%i.env
+
+[Service]
+User=partner-sync
+Group=partner-sync
+EnvironmentFile=/etc/partner-sync/%i.env
+Environment=LAB_ENV=%i
+ExecStart=/usr/local/bin/partner-sync
+Restart=always
+RestartSec=3
+StandardOutput=append:/var/log/incident-lab/partner-sync-%i.jsonl
+StandardError=journal
+SyslogIdentifier=partner-sync
+
+[Install]
+WantedBy=multi-user.target
