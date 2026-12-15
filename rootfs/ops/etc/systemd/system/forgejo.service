@@ -6,6 +6,10 @@ Wants=network-online.target
 [Service]
 User=forgejo
 Group=forgejo
+# systemd enters the working directory before any Exec line, forgejo-setup included, so it must
+# create the directory itself: the image has none (the forgejo user has no home).
+StateDirectory=forgejo
+StateDirectoryMode=0750
 WorkingDirectory=/var/lib/forgejo
 Environment=HOME=/var/lib/forgejo USER=forgejo
 ExecStartPre=+/usr/local/libexec/forgejo-setup

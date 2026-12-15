@@ -258,6 +258,24 @@ def test_browsers_are_the_on_call_engineer_and_only_loopback_is_trusted():
     assert 'labels: ["edge:host"]' in Path("rootfs/edge/etc/forgejo-runner/config.yml").read_text()
 
 
+def test_every_working_directory_exists_before_its_unit_starts():
+    # systemd enters WorkingDirectory before the first Exec line, ExecStartPre included, so the
+    # unit's StateDirectory or the image must create it. v8's Forgejo failed with 200/CHDIR.
+    dockerfile = Path("rootfs/Dockerfile").read_text()
+    units = list(Path("rootfs").glob("*/etc/systemd/system/*.service"))
+    assert units
+    for unit in units:
+        text = unit.read_text()
+        found = re.search(r"^WorkingDirectory=(.+)$", text, re.M)
+        if not found or found.group(1).startswith("-"):
+            continue
+        path = found.group(1).strip()
+        state = {"/var/lib/" + name for line in re.findall(r"^StateDirectory=(.+)$", text, re.M)
+                 for name in line.split()}
+        home = re.search(r"--home-dir " + re.escape(path) + r" --create-home", dockerfile)
+        assert path in state or home, f"{unit}: nothing creates {path}"
+
+
 def test_the_daemon_unit_reads_its_key_file_at_start():
     unit = Path("rootfs/edge/etc/systemd/system/partner-sync@.service").read_text()
     assert "EnvironmentFile=/etc/partner-sync/%i.env" in unit
