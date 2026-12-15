@@ -73,12 +73,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(404, {"error": "not_found"}, request_id)
         data = json.loads(path.read_text())
         event_id = str(uuid.uuid4())
-        for cid in data["credential_ids"]:
-            print(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(),
-                              "stream": "edge-diagnostics", "service": "edge-01",
-                              "event": "artifact_accessed", "outcome": "success",
-                              "event_id": event_id, "request_id": request_id,
-                              "credential_id": cid, "artifact_id": name}), flush=True)
+        # The access record names the artifact, never the keys inside it.
+        print(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(),
+                          "stream": "edge-diagnostics", "service": "edge-01",
+                          "event": "artifact_accessed", "outcome": "success",
+                          "event_id": event_id, "request_id": request_id,
+                          "artifact_id": name}), flush=True)
         self.respond(200, {"artifact_id": name, "content": data["content"]}, request_id, event_id)
 
 

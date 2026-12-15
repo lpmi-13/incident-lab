@@ -6,7 +6,10 @@ for the next incident, then checks the log index, credential roster, Kubernetes 
 release-trace Jobs from the learner side. It prints IDs and timings, never key values.
 """
 
+import base64
+import hashlib
 import json
+import re
 import subprocess
 import time
 from urllib.parse import urlencode
@@ -40,9 +43,10 @@ def run(*args):
 def bound_credentials():
     found = {}
     for service in SERVICES:
-        found[service] = run("kubectl", "-n", "incident-lab", "get", "secret", service + "-key",
-                             "-o", "jsonpath={.data.credential_id}")
-    return found  # Base64 credential IDs only; the secret field is never read.
+        encoded = run("kubectl", "-n", "incident-lab", "get", "secret", service + "-key",
+                      "-o", "jsonpath={.data.api_key}")
+        found[service] = hashlib.sha256(base64.b64decode(encoded)).hexdigest()
+    return found  # SHA-256 of each bound key; the key values are never kept or printed.
 
 
 def roster_ids():
@@ -80,7 +84,10 @@ def main():
     new_roster = roster_ids()
     assert new_roster and not new_roster & old_roster, "credentials from the previous scenario remain"
     new_bindings = bound_credentials()
-    assert all(new_bindings[name] != old_bindings[name] for name in SERVICES)
+    assert all(new_bindings[name] != old_bindings[name] for name in SERVICES), \
+        "a service binding still holds the previous scenario's key"
+    hashes = set(re.findall(r"\b[0-9a-f]{64}\b", run("keys", "list")))
+    assert set(new_bindings.values()) <= hashes, "a service binding's key hash is not in the roster"
     jobs = json.loads(run("kubectl", "-n", "incident-lab", "get", "jobs", "-l", LABEL, "-o", "json"))["items"]
     assert len(jobs) <= 1, "release-trace Jobs from the previous scenario remain"
     assert room("/api/preflight")["ready"], "services are not healthy in the new scenario"

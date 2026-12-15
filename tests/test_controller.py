@@ -4,7 +4,6 @@ import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -12,10 +11,26 @@ from urllib.request import Request, urlopen
 import psycopg
 import pytest
 
-from lab.controller import Controller, Handler as RoomHandler, call, make_scenario
+from lab.auth import Handler as AuthHandler, Store as AuthStore, key_hash
+from lab.business import Handler as BusinessHandler, Store as BusinessStore
+from lab.controller import LEARNER, Controller, Handler as RoomHandler, call, make_scenario
 from lab.diagnostics import Handler as DiagnosticsHandler
-from lab.identity import Handler as IdentityHandler, Store
 from lab import controller as controller_module, keys
+from tests.helpers import database_url, gateway, reset_database, serve
+
+
+def start_stack(dsn, tmp_path, token="test-admin-token"):
+    """Real auth, business and diagnostics services behind the stand-in gateway."""
+    reset_database(dsn)
+    AuthHandler.store, AuthHandler.admin_token = AuthStore(dsn), token
+    BusinessHandler.store, BusinessHandler.admin_token = BusinessStore(dsn), token
+    DiagnosticsHandler.directory = tmp_path / "diagnostics"
+    DiagnosticsHandler.admin_token = token
+    servers = {}
+    for name, handler in (("auth", AuthHandler), ("app", BusinessHandler), ("diag", DiagnosticsHandler)):
+        servers[name] = serve(handler)
+    servers["edge"] = serve(gateway(servers["auth"][1], servers["app"][1], servers["diag"][1]))
+    return {name: url for name, (_, url) in servers.items()}, [server for server, _ in servers.values()]
 
 
 def test_service_binding_health_follows_rotation_lineage():
@@ -36,10 +51,11 @@ def test_service_binding_health_follows_rotation_lineage():
 def test_replacement_service_must_have_a_valid_live_binding(monkeypatch):
     controller = object.__new__(Controller)
     controller.edge_url = "http://edge.invalid"
-    values = {"credential_id": "cred_new", "secret": "cil_new"}
+    new_key, owner = "nw_live_" + "N" * 32, "svc_export_abcdef"
+    values = {"api_key": new_key, "tenant_id": "t1"}
 
     controller.kubeconfig = None
-    assert not controller.service_binding_uses("export", "cred_new")
+    assert not controller.service_binding_uses("export", key_hash(new_key), owner)
     controller.kubeconfig = "/tmp/test-kubeconfig"
 
     def fake_run(*_args, **_kwargs):
@@ -47,15 +63,15 @@ def test_replacement_service_must_have_a_valid_live_binding(monkeypatch):
         return type("Result", (), {"stdout": json.dumps({"data": encoded}).encode()})()
 
     monkeypatch.setattr(controller_module.subprocess, "run", fake_run)
-    monkeypatch.setattr(controller_module, "call", lambda _base, _path, **kwargs:
-                        (200, {"credential_id": "cred_new"}, {})
-                        if kwargs.get("secret") == "cil_new" else (401, {}, {}))
-    assert controller.service_binding_uses("export", "cred_new")
-    values["credential_id"] = "cred_old"
-    assert not controller.service_binding_uses("export", "cred_new")
-    values["credential_id"] = "cred_new"
-    values["secret"] = "cil_wrong"
-    assert not controller.service_binding_uses("export", "cred_new")
+    monkeypatch.setattr(controller_module, "call", lambda _base, path, **kwargs:
+                        (200, {"principal_id": owner}, {})
+                        if path == "/v1/whoami" and kwargs.get("secret") == new_key else (401, {}, {}))
+    assert controller.service_binding_uses("export", key_hash(new_key), owner)
+    # The Secret must hold the replacement itself: the binding is matched by the key's hash.
+    assert not controller.service_binding_uses("export", key_hash("nw_live_" + "O" * 32), owner)
+    assert not controller.service_binding_uses("export", key_hash(new_key), "svc_other")
+    values["api_key"] = "nw_live_" + "W" * 32
+    assert not controller.service_binding_uses("export", key_hash(new_key), owner)
 
 
 def test_ready_room_starts_incident_without_a_baseline_wait(monkeypatch):
@@ -109,7 +125,10 @@ def test_room_lead_points_to_relevant_log_events(template, event, monkeypatch):
     seen = []
     monkeypatch.setattr(controller, "log_seen", lambda value, field: seen.append((value, field)) or True)
     assert controller.evidence_indexed()
-    assert seen == [(value, "event_id") for value in ("routine", "a", "b", "c")]
+    # The scope grant "c" lives only in the key service's audit, never in the index.
+    assert seen == [(value, "event_id") for value in ("routine", "a", "b")]
+    controller.state["evidence"]["privilege"] = []
+    assert not controller.evidence_indexed()
     status = controller.public_status()
     assert f"event:{event}" in status["lead"]["query"]
     assert controller.state["target_ids"][0] not in json.dumps(status["lead"])
@@ -145,20 +164,24 @@ def test_baseline_grant_and_scheduled_rotation(tmp_path, monkeypatch):
     assert maintenance["credential_id"] not in state["target_ids"]
     controller = object.__new__(Controller)
     controller.state = state
-    controller.app_url = "http://identity.invalid"
+    controller.auth_url = "http://auth.invalid"
     controller.admin_token = "test-admin-token"
     controller.state_path = tmp_path / "private.json"
     state["phase"] = "baseline"
     calls = []
+    expires = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()
 
-    def fake_call(_base, path, **_kwargs):
+    def fake_call(base, path, **kwargs):
+        assert base == controller.auth_url
+        # Routine key changes belong to the seeded colleague, never to the learner.
+        assert kwargs.get("actor") == ("engineer", state["engineer"])
         calls.append(path)
         if path == "/internal/grants":
             return 200, {"event_id": "grant-event"}, {}
-        if path.endswith("/replacement"):
-            return 200, {"credential_id": "cred_replacement", "secret": "cil_replacement"}, {}
-        if path.endswith("/revoke"):
-            return 200, {"state": "revoked"}, {}
+        if path.endswith("/roll"):
+            assert kwargs["data"] == {"grace_seconds": 60}
+            return 200, {"credential_id": "cred_replacement", "key": "nw_live_" + "M" * 32,
+                         "old_expires_at": expires}, {}
         raise AssertionError(path)
 
     monkeypatch.setattr("lab.controller.call", fake_call)
@@ -171,61 +194,15 @@ def test_baseline_grant_and_scheduled_rotation(tmp_path, monkeypatch):
 
     state["started_at"] = (datetime.now(timezone.utc) - timedelta(seconds=65)).isoformat()
     controller.maintain_baseline()
-    assert old["state"] == "revoked" and maintenance["rotation_done"]
-    assert controller.key("cred_replacement")["secret"] == "cil_replacement"
+    # Rolled with a grace period: the old key expires on its own rather than being revoked.
+    assert old.get("state", "active") == "active" and old["expires_at"] == expires
+    assert maintenance["rotation_done"]
+    assert controller.key("cred_replacement")["secret"] == "nw_live_" + "M" * 32
     assert controller.key("cred_replacement")["scopes"] == old["scopes"]
-    assert len(calls) == 3
+    assert len(calls) == 2
+    controller.maintain_baseline()
+    assert len(calls) == 2
     assert json.loads(controller.state_path.read_text())["maintenance"]["rotation_done"]
-
-
-def serve(handler):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server, f"http://127.0.0.1:{server.server_port}"
-
-
-def edge_proxy(app_url, diag_url):
-    """A stand-in for the edge Nginx routes: diagnostics to one service, the API to the other."""
-
-    class Edge(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_GET(self):
-            self.forward()
-
-        def do_POST(self):
-            self.forward()
-
-        def forward(self):
-            base = diag_url if self.path.startswith("/diagnostics/") else app_url
-            length = int(self.headers.get("Content-Length", "0"))
-            data = self.rfile.read(length) if length else None
-            headers = {k: v for k, v in self.headers.items() if k.lower() in
-                       ("authorization", "x-request-id", "x-client-label", "content-type")}
-            req = Request(base + self.path, data=data, method=self.command, headers=headers)
-            try:
-                response = urlopen(req, timeout=5)
-            except HTTPError as exc:
-                response = exc
-            with response:
-                body = response.read()
-                self.send_response(response.status)
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Content-Type", "application/json")
-                if response.headers.get("X-Event-ID"):
-                    self.send_header("X-Event-ID", response.headers["X-Event-ID"])
-                self.end_headers()
-                self.wfile.write(body)
-
-    return Edge
-
-
-def reset_database(dsn):
-    with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
-        conn.execute("CREATE SCHEMA public")
-        conn.execute(open("schema.sql", encoding="utf-8").read())
 
 
 @pytest.mark.parametrize("template,kind", [("support_export", "human"), ("worker_bundle", "service")])
@@ -234,34 +211,38 @@ def test_room_containment_requires_evidence_and_protects_service_keys(tmp_path, 
     controller.state = make_scenario(b"u" * 32, template)
     controller.state["phase"] = "incident"
     controller.lock = threading.RLock()
-    controller.app_url = "http://identity.invalid"
+    controller.app_url = "http://business.invalid"
+    controller.auth_url = "http://auth.invalid"
     controller.edge_url = "http://edge.invalid"
     controller.admin_token = "private-test-token"
     controller.state_path = tmp_path / "private.json"
     credential_id = controller.state["target_ids"][0]
+    owner = controller.key(credential_id)["principal_id"]
     replacement_id = "cred_" + "f" * 16
-    replacement_secret = "cil_test_replacement"
+    replacement_key = "nw_live_" + "R" * 32
     row = {"credential_id": credential_id, "display_name": "Example Owner",
            "kind": kind, "name": "on-call 2", "state": "active",
-           "scopes": ["catalog:read", "exports:write"], "secret": "never-return-this"}
+           "scopes": ["catalog:read", "exports:write"], "key_hash": "0" * 64}
     calls = []
 
     def fake_call(_base, path, **kwargs):
         calls.append((path, kwargs.get("method")))
-        if path == "/admin/keys/" + credential_id:
+        if kwargs.get("method") == "POST":
+            assert kwargs.get("actor") == LEARNER  # Room actions are the learner's own.
+        if path == "/v1/keys/" + credential_id:
             return 200, row, {}
-        if path == "/admin/keys/" + replacement_id:
+        if path == "/v1/keys/" + replacement_id:
             return 200, {"state": "active"}, {}
-        if path == "/admin/keys/" + credential_id + "/replacement":
-            return 200, {"credential_id": replacement_id, "secret": replacement_secret}, {}
-        if path == "/admin/keys/" + credential_id + "/revoke":
+        if path == "/v1/keys/" + credential_id + "/roll":
+            return 200, {"credential_id": replacement_id, "key": replacement_key}, {}
+        if path == "/v1/keys/" + credential_id + "/revoke":
             row["state"] = "revoked"
             return 200, {"state": "revoked"}, {}
-        if path == "/v1/auth/check":
-            if kwargs.get("secret") == replacement_secret:
-                return 200, {"credential_id": replacement_id}, {}
-            return (401 if row["state"] == "revoked" else 200), {}, {}
-        if path == "/v1/catalog" and kwargs.get("secret") == replacement_secret:
+        if path == "/v1/whoami":
+            if kwargs.get("secret") == replacement_key:
+                return 200, {"principal_id": owner}, {}
+            return (401 if row["state"] == "revoked" else 200), {"principal_id": owner}, {}
+        if path == "/v1/catalog" and kwargs.get("secret") == replacement_key:
             return 200, {}, {}
         raise AssertionError(path)
 
@@ -280,7 +261,7 @@ def test_room_containment_requires_evidence_and_protects_service_keys(tmp_path, 
         assert not calls
         status, details, _ = call(room_url, path)
         assert status == 200 and details["kind"] == kind
-        assert "secret" not in details and "private-test-token" not in json.dumps(details)
+        assert "key_hash" not in details and "private-test-token" not in json.dumps(details)
         form_post = Request(room_url + path + "/rotate", data=b"", method="POST",
                             headers={"Content-Type": "application/x-www-form-urlencoded"})
         with pytest.raises(HTTPError) as error:
@@ -290,10 +271,10 @@ def test_room_containment_requires_evidence_and_protects_service_keys(tmp_path, 
         if kind == "human":
             assert status == 200 and result["state"] == "revoked"
             assert result["replacement_id"] == replacement_id
-            assert result["replacement_secret"] == replacement_secret
+            assert result["replacement_secret"] == replacement_key
             assert row["state"] == "revoked"
             assert call(room_url, path + "/rotate", method="POST")[1] == result
-            assert sum(path.endswith("/replacement") for path, _ in calls) == 1
+            assert sum(path.endswith("/roll") for path, _ in calls) == 1
         else:
             assert status == 409 and result["error"] == "service_requires_rotation"
             assert row["state"] == "active"
@@ -307,46 +288,41 @@ def test_room_containment_requires_evidence_and_protects_service_keys(tmp_path, 
     ("worker_bundle", True), ("release_trace", False), ("release_trace", True),
 ])
 def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, capsys, template, two_key):
-    dsn = os.environ.get("TEST_DATABASE_URL")
-    if not dsn:
-        pytest.skip("set TEST_DATABASE_URL to a disposable PostgreSQL database")
-    with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
-        conn.execute("CREATE SCHEMA public")
-        conn.execute(open("schema.sql", encoding="utf-8").read())
+    dsn = database_url()
     token = "test-admin-token"
-    IdentityHandler.store = Store(dsn, "test-pepper-with-enough-entropy-123")
-    IdentityHandler.admin_token = token
-    DiagnosticsHandler.directory = tmp_path / "diagnostics"
-    DiagnosticsHandler.admin_token = token
-    app, app_url = serve(IdentityHandler)
-    diag, diag_url = serve(DiagnosticsHandler)
-    edge, edge_url = serve(edge_proxy(app_url, diag_url))
+    urls, servers = start_stack(dsn, tmp_path, token)
+    edge_url = urls["edge"]
     try:
-        controller = Controller(app_url=app_url, edge_url=edge_url, diagnostics_url=diag_url,
-                                admin_token=token, state_path=tmp_path / "private.json",
+        controller = Controller(app_url=urls["app"], auth_url=urls["auth"], edge_url=edge_url,
+                                diagnostics_url=urls["diag"], admin_token=token,
+                                state_path=tmp_path / "private.json",
                                 baseline_seconds=9999, retry_seconds=9999, stable_seconds=0,
                                 template=template, two_key=two_key)
         # The HTTP integration fixture has no Kubernetes Secret; the dedicated binding test covers it.
-        monkeypatch.setattr(controller, "service_binding_uses", lambda _service, _credential_id: True)
+        monkeypatch.setattr(controller, "service_binding_uses", lambda *_: True)
         assert len([c for c in controller.state["credentials"] if c.get("state", "active") == "active" and not c.get("expires_at")]) == 21
         controller.start()
         controller.trigger()
         target_id = controller.state["target_ids"][0]
         target = controller.key(target_id)
+        # The leak holds the full keys but never their IDs: the record is found by its hash.
+        leak = call(edge_url, "/diagnostics/" + controller.state["artifact_id"])[1]["content"]
+        assert all(controller.key(cid)["secret"] in leak for cid in controller.state["target_ids"])
+        assert not any(c["credential_id"] in leak for c in controller.state["credentials"])
         admin_file = tmp_path / "admin-token"
         admin_file.write_text(token)
         monkeypatch.setenv("KEYS_ADMIN_TOKEN_FILE", str(admin_file))
-        monkeypatch.setenv("KEYS_API_URL", app_url)
+        monkeypatch.setenv("KEYS_API_URL", urls["auth"])
+        monkeypatch.setenv("KEYS_EDGE_URL", edge_url)
         keys.main(["list"])
-        assert target_id in capsys.readouterr().out
+        listing = capsys.readouterr().out
+        target_line = next(line for line in listing.splitlines() if key_hash(target["secret"]) in line)
+        assert target_line.startswith(target_id) and target["secret"] not in listing
         keys.main(["show", target_id])
         assert target_id in capsys.readouterr().out
         keys.main(["history", target_id])
         history_text = capsys.readouterr().out
-        assert "scope" in history_text
-        if template == "release_trace":
-            assert controller.state["source_label"] in history_text
+        assert "scope" in history_text and controller.state["engineer"] in history_text
         assert controller.state["evidence"]["action"]
         assert controller.state["evidence"]["leak"]
         assert controller.state["evidence"]["privilege"]
@@ -361,20 +337,20 @@ def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, capsys, templa
             incomplete = controller.evaluate()
             assert not incomplete["passed"]  # Disabling the exposed key alone is insufficient.
             replacement_status, replacement, _ = call(
-                app_url, f"/admin/keys/{cid}/replacement", method="POST", token=token)
+                urls["auth"], f"/v1/keys/{cid}/roll", method="POST", token=token, actor=LEARNER, data={})
             assert replacement_status == 200
             assert controller.evaluate()["passed"] is False  # An unused replacement is insufficient.
             if kind == "service":
                 principal = next(p for p in controller.state["principals"]
                                  if p["principal_id"] == controller.key(cid)["principal_id"])
                 path = "/v1/credits" if "credits:write" in controller.key(cid)["scopes"] else "/v1/exports"
-                assert call(edge_url, path, method="POST", secret=replacement["secret"],
+                assert call(edge_url, path, method="POST", secret=replacement["key"],
                             data={"tenant_id": principal["tenant_id"]})[0] == 200
             else:
-                assert call(edge_url, "/v1/catalog", secret=replacement["secret"])[0] == 200
+                assert call(edge_url, "/v1/catalog", secret=replacement["key"])[0] == 200
             if i < len(controller.state["target_ids"]) - 1:
                 assert controller.evaluate()["passed"] is False
-        assert call(edge_url, "/v1/auth/check", secret=target["secret"])[0] == 401
+        assert call(edge_url, "/v1/whoami", secret=target["secret"])[0] == 401
         privileged_path = "/v1/credits" if template == "release_trace" else "/v1/exports"
         assert call(edge_url, privileged_path, method="POST", secret=target["secret"],
                     data={"tenant_id": controller.state["tenants"][0]["tenant_id"]})[0] == 401
@@ -400,9 +376,8 @@ def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, capsys, templa
         controller.stop.set()
         controller.thread.join(timeout=2)
     finally:
-        edge.shutdown()
-        diag.shutdown()
-        app.shutdown()
+        for server in servers:
+            server.shutdown()
 
 
 def test_seed_replay_for_every_template():
@@ -477,7 +452,8 @@ def test_new_scenario_queues_one_fresh_seed(tmp_path):
 def test_reset_provisioning_rebuilds_the_world_in_order(tmp_path, monkeypatch):
     controller = bare_controller(tmp_path, make_scenario(b"r" * 32, "worker_bundle", True))
     controller.state.update(phase="provisioning", reset=True, scenario_number=4)
-    controller.app_url = "http://identity.invalid"
+    controller.app_url = "http://business.invalid"
+    controller.auth_url = "http://auth.invalid"
     controller.diagnostics_url = "http://diagnostics.invalid"
     controller.admin_token = "private-test-token"
     controller.kubeconfig = "/tmp/test-kubeconfig"
@@ -493,12 +469,16 @@ def test_reset_provisioning_rebuilds_the_world_in_order(tmp_path, monkeypatch):
     (storage / "flock.lock").write_text("")
     steps = []
 
-    def fake_call(_base, path, **kwargs):
+    def fake_call(base, path, **kwargs):
         steps.append(("call", kwargs.get("method", "GET"), path))
         if path == "/internal/bootstrap":
             assert kwargs["data"]["replace"] is True
-            assert {c["credential_id"] for c in kwargs["data"]["credentials"]} == \
-                {c["credential_id"] for c in controller.state["credentials"]}
+            if base == controller.auth_url:
+                assert {c["credential_id"] for c in kwargs["data"]["credentials"]} == \
+                    {c["credential_id"] for c in controller.state["credentials"]}
+            else:
+                assert base == controller.app_url
+                assert kwargs["data"]["tenants"] == controller.state["tenants"]
         return 200, {}, {}
 
     applied = []
@@ -523,8 +503,10 @@ def test_reset_provisioning_rebuilds_the_world_in_order(tmp_path, monkeypatch):
     assert commands.count("kubectl -n incident-lab") == 2 + len(controller_module.RESTART_ON_RESET)
     bound = {item["metadata"]["name"]: item["stringData"] for item in applied}
     for service, credential_id in controller.state["bindings"].items():
-        assert bound[service + "-key"]["credential_id"] == credential_id
-        assert bound[service + "-key"]["secret"] == controller.key(credential_id)["secret"]
+        # The client's Secret holds its key and tenant only; its key ID would skip the hash step.
+        assert bound[service + "-key"] == {"api_key": controller.key(credential_id)["secret"],
+                                           "tenant_id": bound[service + "-key"]["tenant_id"]}
+    assert sum(step == ("call", "POST", "/internal/bootstrap") for step in steps) == 2
     assert storage.is_dir() and not any(storage.iterdir())
     assert controller.state["phase"] == "ready" and "reset" not in controller.state
     assert json.loads(controller.state_path.read_text())["phase"] == "ready"
@@ -594,7 +576,7 @@ def test_diagnostics_clear_requires_the_admin_token(tmp_path):
     try:
         assert call(diag_url, "/internal/artifacts/capture_abcdef1234", method="PUT",
                     token="private-test-token",
-                    data={"content": "synthetic", "credential_ids": ["cred_x"]})[0] == 200
+                    data={"content": "synthetic"})[0] == 200
         assert call(diag_url, "/internal/artifacts", method="DELETE")[0] == 403
         assert call(diag_url, "/diagnostics/capture_abcdef1234")[0] == 200
         status, result, _ = call(diag_url, "/internal/artifacts", method="DELETE",
@@ -615,22 +597,15 @@ def seed_for(variant):
     ("release_trace", False), ("release_trace", True),
 ])
 def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, variant):
-    dsn = os.environ.get("TEST_DATABASE_URL")
-    if not dsn:
-        pytest.skip("set TEST_DATABASE_URL to a disposable PostgreSQL database")
-    reset_database(dsn)
+    dsn = database_url()
     monkeypatch.setattr(controller_module.secrets, "token_bytes", lambda _n: seed_for(variant))
     token = "test-admin-token"
-    IdentityHandler.store = Store(dsn, "test-pepper-with-enough-entropy-123")
-    IdentityHandler.admin_token = token
-    DiagnosticsHandler.directory = tmp_path / "diagnostics"
-    DiagnosticsHandler.admin_token = token
-    app, app_url = serve(IdentityHandler)
-    diag, diag_url = serve(DiagnosticsHandler)
-    edge, edge_url = serve(edge_proxy(app_url, diag_url))
+    urls, servers = start_stack(dsn, tmp_path, token)
+    edge_url = urls["edge"]
     try:
-        controller = Controller(app_url=app_url, edge_url=edge_url, diagnostics_url=diag_url,
-                                admin_token=token, state_path=tmp_path / "private.json",
+        controller = Controller(app_url=urls["app"], auth_url=urls["auth"], edge_url=edge_url,
+                                diagnostics_url=urls["diag"], admin_token=token,
+                                state_path=tmp_path / "private.json",
                                 baseline_seconds=9999, retry_seconds=9999, stable_seconds=0,
                                 seed="ab" * 32)
         controller.stop.set()  # Drive every phase from the test, not the background loop.
@@ -639,7 +614,7 @@ def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, va
         controller.trigger()
         old = controller.state
         old_secret = controller.key(old["target_ids"][0])["secret"]
-        assert call(edge_url, "/v1/auth/check", secret=old_secret)[0] == 200
+        assert call(edge_url, "/v1/whoami", secret=old_secret)[0] == 200
         assert call(edge_url, "/diagnostics/" + old["artifact_id"])[0] == 200
 
         controller.new_scenario()
@@ -648,12 +623,15 @@ def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, va
         assert controller.state["seed"] != old["seed"]
         assert controller.state["template"] == variant[0]
         assert len(controller.state["target_ids"]) == (2 if variant[1] else 1)
-        assert call(edge_url, "/v1/auth/check", secret=old_secret)[0] == 401
+        assert call(edge_url, "/v1/whoami", secret=old_secret)[0] == 401
         assert call(edge_url, "/diagnostics/" + old["artifact_id"])[0] == 404
         with psycopg.connect(dsn) as conn:
             old_ids = [c["credential_id"] for c in old["credentials"]]
-            assert conn.execute("SELECT count(*) FROM audit_events WHERE credential_id = ANY(%s)",
+            assert conn.execute("SELECT count(*) FROM key_events WHERE credential_id = ANY(%s)",
                                 (old_ids,)).fetchone()[0] == 0
+            old_tenants = [t["tenant_id"] for t in old["tenants"]]
+            assert conn.execute("SELECT count(*) FROM audit_events WHERE tenant_id = ANY(%s)",
+                                (old_tenants,)).fetchone()[0] == 0
             assert conn.execute("SELECT count(*) FROM credentials").fetchone()[0] == \
                 len(controller.state["credentials"])
 
@@ -664,6 +642,5 @@ def test_new_scenario_replaces_the_real_identity_world(tmp_path, monkeypatch, va
         assert controller.state["phase"] == "incident"
         assert controller.state["evidence"]["action"] and controller.state["evidence"]["leak"]
     finally:
-        edge.shutdown()
-        diag.shutdown()
-        app.shutdown()
+        for server in servers:
+            server.shutdown()

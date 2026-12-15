@@ -5,8 +5,9 @@ This file is the local handoff record. Update it immediately after each discrete
 ## Current state (2026-12-14)
 
 - The implementation is in this repository. The owner-only iximiuz playground is `incident-lab-2a99a5d5` at `https://labs.iximiuz.com/playgrounds/incident-lab-2a99a5d5`. Its manifest uses five neutral-name digest-pinned GHCR rootfs packages and the default Support export scenario. The superseded playground and all five superseded packages have been removed.
-- Authored live runs completed Support export one-key, Worker bundle one-key and two-key, and Release trace two-key. Live rotation, interruption, deleted-key repair, two-key failure after one containment, recovery from paused ingestion, and baseline maintenance were observed. The latest full PostgreSQL-backed suite passed (`14 passed`); the later focused mass-revocation test passed (`1 passed`).
-- The user clarified on 2026-12-05 that the remaining acceptance check is an automated start-to-remediation run, not an independent blind learner study. A fresh run of the current published playground passed that check with indexed-log discovery and exact-key remediation. The separate 35–45-minute open-browser-terminal behavior has not been measured. Room containment, tab changes and the in-place new-scenario control are in the working tree and were published by the user as v4 on 2026-12-14; the new-scenario probe passed live on that version (see the live validation history). Generated secrets and evidence submissions are under ignored `.build/`.
+- Authored live runs completed Support export one-key, Worker bundle one-key and two-key, and Release trace two-key. Live rotation, interruption, deleted-key repair, two-key failure after one containment, recovery from paused ingestion, and baseline maintenance were observed. The latest full PostgreSQL-backed suite passed on 2026-12-14 (`53 passed`, after redesign phase 1).
+- The user clarified on 2026-12-05 that the remaining acceptance check is an automated start-to-remediation run, not an independent blind learner study. A fresh run of the current published playground passed that check with indexed-log discovery and exact-key remediation. The separate 35–45-minute open-browser-terminal behavior has not been measured. Room containment, tab changes and the in-place new-scenario control were published by the user as v4 on 2026-12-14; the new-scenario probe passed live on that version (see the live validation history). The user then published v5 on 2026-12-14 with the SIGTERM handlers, and `playground/manifest.yaml` pins v5. A live run of v5 passed the new-scenario probe, prompt pod shutdown and a headless-browser check of the new-scenario button (see the live validation history). On 2026-12-14 the user published redesign phase 1 as v6, which could not start a run: the controller waited for scope-grant events that the key service never ships to the index. The user published the fix as v7 on 2026-12-15. Only the ops image changed, and the local manifest and remote playground pin the same `rootfs:v7` digests. **v7 passed its live check on 2026-12-15** (see the live validation history): boot, gateway, index, bindings, the hash path, all three templates (including the first service-key rotation against a real Secret), three in-place resets, and memory. Generated secrets and evidence submissions are under ignored `.build/`.
+- The next major work is the redesign agreed with the user on 2026-12-14 (see **Redesign plan** below). Phase 1 (key service, gateway, actor attribution) is built and passes local and live checks as v7. The learner path stays an interim mix until phases 3–5 land: the Room text describes hashing, while the evidence form and the `keys` CLI remain. Publish further intermediate states only when the user asks.
 
 ## Completed
 
@@ -70,6 +71,46 @@ This file is the local handoff record. Update it immediately after each discrete
 - Rebuilt all five rootfs images with `make images`. Checked that the generated edge, ops, admin-token, and API Secret inputs agree on the replacement token without printing it.
 - Reran `.venv/bin/python e2e/local_stack.py` against the rebuilt images. It passed the Room, both Nginx routes, leak artifact, real attack, CLI revocation, and evaluator. `make check` passed. Its containers and network were removed; the disposable PostgreSQL test container was stopped and removed too.
 - These images remain local `:dev` tags. No image has been pushed, and no playground has been created.
+
+### 2026-12-14 — Redesign phase 1: key service, gateway and actor attribution
+
+- **Key service** (`lab/auth.py`, Deployment `auth-api`, 2 replicas, NodePort 30081), modelled on Unkey:
+  - Keys are `nw_live_` (or `nw_test_`) plus 32 base62 characters. They are stored only as hex SHA-256 (`credentials.key_hash`), and the HMAC pepper is gone. `GET /v1/keys?hash=` finds a record by hash.
+  - `GET /v1/verify` is the gateway's `auth_request` target. It returns `X-Auth-Result` (`VALID`, `MISSING`, `NOT_FOUND`, `REVOKED`, `EXPIRED`, `WRONG_ENVIRONMENT`), plus principal, tenant, scopes and env on success. It updates `last_used_at` and logs nothing.
+  - `POST /v1/keys/ID/roll {grace_seconds}` issues a replacement with the same owner, env and scopes. A grace period sets the old key's expiry; with no grace the old key stays active until revoked. Rolling a revoked key still repairs it. `POST /v1/keys/ID/revoke` revokes. There is no separate delete any more.
+  - Every change records its actor from `X-Actor-Kind` (`system`, `engineer` plus `X-Actor-Name`, or `learner`) in the new append-only `key_events` table.
+- **Business API** (`lab/business.py`, replacing `lab/identity.py`; still Deployment `platform-api`, NodePort 30080):
+  - It trusts only the gateway's `X-Principal-ID`, `X-Tenant-ID`, `X-Scopes` and `X-Env`, and returns 401 without them. `GET /v1/whoami` replaces `/v1/auth/check`.
+  - Its audit stream is now `platform-audit` and names the principal and tenant only. `exports` and `audit_events` lost `credential_id`, and no foreign key crosses between the two services' tables.
+- **Gateway** (edge-01 nginx):
+  - `/v1/` runs `auth_request /_verify` with `X-Gateway-Env: prod`, removes `Authorization`, and forwards only the identity headers. 401, key-service failure and upstream failure each return JSON (`invalid_key`, `key_service_unavailable`, `upstream_unavailable`); anything outside `/v1/`, `/diagnostics/` and `/healthz` returns 404.
+  - The access log adds `env`, `key_hint` (`nw_live_...` plus the last 4 characters; `unrecognized` for other formats) and `auth_result`.
+  - The four clients now call `http://api-gateway`, a Service whose EndpointSlice points at edge-01 (172.16.0.10:80).
+- **No key IDs next to keys:**
+  - Client Secrets hold only `api_key` and `tenant_id`.
+  - Diagnostics access events name the artifact, not credential IDs.
+  - Worker bundle and Release trace artifacts label keys as `EXPORT_API_KEY=` / `DEPLOY_API_KEY=`.
+  - Finding a key's record now takes its hash.
+- **Controller:**
+  - It takes `auth_url` (`AUTH_URL`) beside `app_url`, bootstraps both services, and checks a service binding by the hash of its `api_key`. It reads key usage from `last_used_at`; `/admin/service-health` is gone.
+  - Bootstrap is attributed to the system. A seeded engineer (`state["engineer"]`, one of the humans with a single key) makes the incident's scope grant and the baseline maintenance; the maintenance now rolls with a 60-second grace instead of revoking.
+  - Room rotation acts as the learner.
+  - `RESTART_ON_RESET` includes `auth-api`.
+- **Interim learner path** (replaced in phases 3–5): the Room's trace step, lead query and hint now describe gateway → redacted key → leaked full key → `sha256sum` → `sudo keys list`. The `keys` CLI uses the key service as the learner, prints full hashes, and patches only `api_key`; `keys delete` is gone.
+- **Check:**
+  - `make check` passed. The disposable PostgreSQL-backed suite passed (`53 passed`), including new `tests/test_auth.py` (storage, verify codes, grace, repair, actors, HTTP contract), `tests/test_business.py`, `tests/test_gateway_config.py` (key-hint regex and forwarded headers), and a check that the leak holds keys but no key IDs.
+  - `make images` rebuilt all six images; `nginx -t` passed in the edge image, whose nginx has `http_auth_request_module`.
+  - `e2e/local_stack.py` passed through the real nginx gateway. The attacker's gateway lines all carry the target's hint, `REVOKED` appears after rotation, no full key or key ID appears in the gateway log or the app container's output, and a new Worker bundle scenario started in place.
+  - The test database container was stopped and removed.
+- **Not checked:** k3s (auth-api scheduling, the api-gateway EndpointSlice route from pods to edge-01, binding checks against a real Secret) and the free-tier memory cost of two more pods. No image had been pushed when this check ran; the user then began publishing phase 1 as v6 (see Current state). `tools/live_*.py` still match v5.
+
+### 2026-12-15 — Index-readiness fix for v6 and probe update
+
+- **Bug (found live, see the v6 entry in the live validation history):** `Controller.evidence_indexed()` waited for every evidence event ID in VictoriaLogs, including the scope-grant (`privilege`) events. In v6 those come from the key service's `/internal/grants`, which records them only in `key_events` and never emits them. So `logs_ready` could never become true on k3s. Local checks missed it because `log_seen()` returns True when there is no `log_url`, and neither the local stack nor the tests have a VictoriaLogs instance.
+- **Fix** (`lab/controller.py`): the check still requires the grant events to exist, but it waits only on the context, action and leak events (plus trace for Release trace), which the business API, diagnostics service and Job pod logs do ship to the index. Grant events stay out of the index, matching the redesign's rule that key lifecycle events belong to the key service's audit. The interim evidence form still accepts the grant event IDs, which learners get from `sudo keys history ID`.
+- `tests/test_controller.py`: the readiness test now asserts the grant ID is never queried and that readiness is false without grant events.
+- `tools/live_new_scenario_probe.py`: it compares bindings by the SHA-256 of each Secret's `api_key` (never printed) instead of the removed `credential_id`, and checks that every new binding's hash is in `keys list`.
+- **Check:** `make check` passed; the disposable PostgreSQL-backed suite passed (`53 passed`); the test database container was stopped and removed. Published by the user as v7 and checked live on 2026-12-15 (see the live validation history).
 
 ## Live validation history
 
@@ -247,21 +288,191 @@ Read-only preparation: `gh auth status` confirms the active GitHub account is `l
 ### 2026-12-14 — Prompt pod shutdown
 
 - `lab/identity.py` and `lab/client.py` now exit with status 0 on SIGTERM. As PID 1 in their containers they previously ignored it, so every rollout waited out the 30-second grace period.
-- Check: new `tests/test_shutdown.py` confirms both modules exit 0 on SIGTERM; a handler-less Python process reports -15 under the same signal. `make check` and the disposable PostgreSQL-backed suite passed (`42 passed`). Not yet published.
+- Check: new `tests/test_shutdown.py` confirms both modules exit 0 on SIGTERM; a handler-less Python process reports -15 under the same signal. `make check` and the disposable PostgreSQL-backed suite passed (`42 passed`). Published by the user as v5 on 2026-12-14 and checked live (next entry).
+
+### 2026-12-14 — v5 live check: pod shutdown and new-scenario button
+
+- A fresh free-tier run `6b207764a262bea85ee2699b` of the v5 manifest reached scenario 1 (Support export) with indexed evidence within about 3 minutes of the start command.
+- **Pod shutdown.** `tools/live_new_scenario_probe.py` passed from `edge-01` as root (scenario 1→2, provisioning 14.0 s, incident 17.3 s, 23 credentials, no release Jobs). A timestamped `kubectl get pods -w` ran during the probe:
+  - The four client pods went from `Terminating` to deleted (`Completed`, exit 0) in 0.4–1.4 seconds.
+  - The two `platform-api` pods went from `Terminating` to deleted in about 1 second.
+  - `kubectl -n incident-lab get pods` immediately after the pass listed only the six new pods, all `Running` with 0 restarts. On v4 the old pods had stayed `Terminating` for about 30 seconds.
+- **Button in a browser.** Headless Chromium (Playwright from the global `@playwright/test` install) drove the live Room through `labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`. Port 18080 is taken by another local service. Results:
+  - Dismissing the confirm sent no POST and left the page on scenario 2.
+  - Mid-incident, the confirm read "Discard this scenario and start a new one with a fresh seed? Its debrief will not be shown." Accepting it POSTed `/api/scenarios` and reloaded the page. "Preparing a new scenario" with "Scenario 3" showed about 0.3 s after the reload, both new-scenario buttons were disabled while it showed, and "Evidence ready" came 15 seconds later with the buttons enabled.
+  - From the debrief, "End exercise" asked "End the exercise and reveal the debrief?" and revealed it (scenario 3 was Worker bundle). The debrief's button asked "Start a new scenario with a fresh seed? Its incident, credentials, and logs replace this one's." It then reloaded to "Preparing a new scenario", Scenario 4, with the debrief hidden. "Evidence ready" followed 20 seconds later.
+  - No page errors or console errors were reported.
+- Cosmetic issues seen (left for the Room rebuild in redesign phase 5):
+  - For about 0.1 s after each reload, the page shows its static placeholders "Preparing" and "Scenario 1" before the first status response.
+  - The service line keeps saying "Waiting for services…" for up to 30 seconds after the new incident is ready, because preflight polls every 30 seconds and the first poll lands during the restart.
+  - After ending, the badge still says "Evidence ready" and the log link stays visible.
+- The run cannot be stopped on the free tier (`402`); it expires on its own after 60 minutes.
+
+### 2026-12-15 — v6 live check (partial): boot blocked by index readiness
+
+- Fresh free-tier run `6b207e27bc65df0502ab4e06` of the v6 manifest. `labctl playground start` did not return within 10 minutes and then exited 1. The run stayed `RUNNING` with `wait_for_room` incomplete. iximiuz destroyed it about 21 minutes after creation, before the 60-minute expiry, so this was cut short.
+- **Boot failed.** `/api/status` showed scenario 1 in phase `incident` with `logs_ready: false` about 8 minutes after the start. `/api/preflight` was fully ready. The index held context, action and leak events but no scope-grant event, because v6 never indexes them (fixed locally the same day; see Completed).
+- **Pods passed.** Two `auth-api` pods ran, one on app-01 and one on app-02. `platform-api` ran ×2 (app-01, app-02); the four clients ran on app-01 and app-02. All were `Running` with 0 restarts. The `api-gateway` EndpointSlice pointed at 172.16.0.10, and the `auth-api` and `platform-api` Services each had two endpoints.
+- **Clients through the gateway passed.** `deploy/export` logged `"outcome": "success"`. `/var/log/nginx/access.log` showed client paths with `"env":"prod"`, `key_hint` like `nw_live_...VhVg` and `"auth_result":"VALID"`. The nginx error log was empty.
+- **Index and bindings passed** (scratch probe, from edge-01 as root):
+  - The last 10 minutes of `stream:gateway-access` had no full key, and every line had `env`, `key_hint` and `auth_result` in the expected form. The raw `access.log` had no full key either.
+  - `stream:platform-audit` lines named principal and tenant, with no `credential_id`.
+  - No `event:authentication` or `stream:identity-audit` events were indexed. The streams seen were `client`, `gateway-access`, `platform-audit`, `edge-diagnostics` and `service`.
+  - All four client Secrets held exactly `api_key` and `tenant_id`.
+- **Hash path and Room remediation passed (Support export, one key):**
+  - The attacker's gateway lines (`source_label:simulated-client-*`) carried `nw_live_...siKJ`.
+  - Their request IDs led to the `platform-audit` action event.
+  - The capture from `edge-01/diagnostics/ID` held two keys. Hashing them matched two roster records: the target `cred_3b19cbe82663aaab` (human), whose last 4 characters match the hint, and the "prior expired sample" decoy.
+  - `keys history` gave one engineer `scope_*` event. The submission was accepted.
+  - Room rotation revoked the target and issued `cred_113d9a37ad004a45`. The phase reached `complete`, and the attacker's next gateway line showed `REVOKED`. Preflight stayed ready.
+- **Learner-facing issue:** `sudo keys list` shows the expired decoy as `active`. The state column ignores `expires_at`; only `keys show` reveals the expiry, so a learner who trusts the list can pick the decoy. The key console (phase 3) should show expiry as a state.
+- **Observed, not diagnosed:** the `auth-api` log on app-02 contained a `BrokenPipeError` traceback from `socketserver` (a client closed before the response was written). Clients kept succeeding. The caller is unknown; check it in the next live run.
+- **Not checked before the run was destroyed:** a service-key scenario with `sudo keys rotate`, the new-scenario probe (`auth-api` restart, binding replacement), and memory. All were checked on v7 (next entry).
+
+### 2026-12-15 — v7 live check: redesign phase 1 on k3s passed
+
+- The manifest and remote playground pinned the same `rootfs:v7` digests; only the ops image differs from v6. Fresh free-tier run `6b210d2abc65df0502ceb9f4`. `labctl playground start` returned in 1 min 37 s, so `wait_for_room` succeeded.
+- **Boot:** scenario 1 (Support export) was in phase `incident` with `logs_ready: true` about 1.5 minutes after the start command. Preflight passed all six checks.
+- **Pods and routes:** two `auth-api` pods, one on app-01 and one on app-02; `platform-api` ×2 (app-01, app-02); the four clients on app-02. All were `Running` with 0 restarts. The `api-gateway` EndpointSlice pointed at 172.16.0.10; `auth-api` and `platform-api` each had two endpoints. `deploy/export` logged `"outcome": "success"`.
+- **Static checks** (`tools/live_interim_probe.py --static`) all passed:
+  - 77 gateway lines; auth results `VALID`, `NOT_FOUND` (background unknown keys) and `-` (routes without `auth_request`).
+  - No full key in the index or the raw `access.log`.
+  - 69 `platform-audit` lines, with no `credential_id`.
+  - No `authentication` or `identity-audit` events indexed.
+  - Client Secrets hold exactly `api_key` and `tenant_id`.
+- **Learner path on every template, through the gateway, hashing and evaluator.** All four scenarios reached `complete` with preflight ready.
+
+  | Scenario | Template | Affected key | Remediation | Replacement |
+  |---|---|---|---|---|
+  | 1 | Support export | human `cred_c6fd2a43fa1ffb5a` | Room rotation | `cred_32f1592f7d55481c` |
+  | 2 | Release trace, two keys | human `cred_d243ad96cf06331b` (Quinn Patel) and service `cred_41183c146b4af44b` (export worker) | Room rotation (human); `keys rotate` (service) | not recorded |
+  | 3 | Worker bundle | service `cred_591849e1bba85d0b` | `keys rotate` | `cred_fa279efdf28c4843` |
+  | 4 | Support export | human `cred_b6b50d03423365a0` | Room rotation | `cred_dc4211527f9047dd` |
+
+  - In scenario 2, both keys' histories read `key_created` (system), `scope_confirmed` (engineer), `key_rolled` (learner), `key_revoked` (learner).
+  - Scenarios 2 and 3 were the first live checks of `service_binding_uses` against a real Secret's `api_key` hash. The evaluator needs the replacement's hash in the actual Secret and fresh traffic after revocation.
+  - Each artifact also held the expired sample decoy. Its hash matched a roster record that `keys list` shows as `active`; only `keys show` reveals the expiry.
+  - Each attacker hint's last 4 characters matched the target's key. Release trace's `verbose_trace` event was indexed.
+  - Scenario 1's attacker hit the gateway once more after revocation and got `REVOKED`. Scenarios 2–4 completed before the next attack, and the attacker retries only during `incident`. The probe now checks each old key's `revoked` state directly and only records `REVOKED` lines.
+- **New scenario:** `tools/live_new_scenario_probe.py`, updated to compare bindings by hash, passed three times (scenarios 1→2, 2→3 from `complete`, 3→4).
+  - Provisioning took 14.0, 18.0 and 14.0 s; the next incident was indexed and ready 21.3, 21.4 and 18.9 s after the request.
+  - 23 credentials each time. Every binding's hash changed and was in the roster.
+  - Each reset replaced all eight pods, both `auth-api` pods included: no pod name survived, all were `Running` with 0 restarts, and each Deployment got a new template hash. Scenario 2's completed release Job pod was gone after the next reset.
+- **Memory** after four scenarios and three resets, compared with v4:
+
+  | Machine | v7 used / total (MiB) | v4 used (MiB) |
+  |---|---|---|
+  | edge-01 | 264 / 973 | 250 |
+  | app-01 | 822 / 1979 | 873 |
+  | app-02 | 488 / 1475 | 482 |
+  | data-01 | 231 / 973 | 227 |
+
+  - `kubectl top`: each `auth-api` pod 26 Mi and 16–18m CPU; `platform-api` 25 Mi; clients 11 Mi. Nodes: app-01 955 Mi (48%), app-02 596 Mi (40%); these figures count cache.
+  - The two extra pods cost little. ops-01 was not measurable (no SSH).
+- **`BrokenPipeError` diagnosed:** one traceback, at 09:50:54 during boot, from `/healthz` on the app-01 `auth-api` pod. The handler opens a new PostgreSQL connection per call; the kubelet's readiness and liveness probes use the default 1-second timeout, so a slow probe at boot hangs up before the reply. There were no restarts. When checked, the other boot pod had already been replaced, and the two pods from the first reset had no tracebacks. Optional fix: set the probes' `timeoutSeconds` to 3, or swallow `BrokenPipeError` in `lab/service.py` `respond`.
+- **Not checked:** the Room in a browser (unchanged since v5) and a long open-terminal session. The free-tier run expires on its own.
+
+## Redesign plan (agreed with the user on 2026-12-14; phase 1 done)
+
+Goal: keep the loop of investigating a user report, isolating an anomaly and remediating it, in a more realistic system. The first incident type stays exposed credentials used by an attacker, but the structure should suit other incident types later.
+
+### Agreed decisions
+
+- **Auth service.**
+  - Build a small one modelled on Unkey's key lifecycle: create, verify, roll with an expiry on the old key (the grace period), and revoke.
+  - Rejected alternatives:
+    - Self-hosted Unkey: MySQL, Redis, MinIO, ClickHouse, Vault, two APIs and a dashboard are too heavy for 1-vCPU VMs in 8 GiB, and it is AGPL.
+    - Kong OSS: its key-auth stores keys in plaintext.
+    - Tyk OSS: it hashes keys, but its dashboard is commercial.
+  - Store keys as plain SHA-256 and drop the HMAC pepper, so learners can hash a leaked key themselves.
+  - The console shows key ID, owner, name, environment and full hash. It never shows a raw key or any of its characters.
+  - Record who performed each key action: the learner through the console, or the system and the planted "other engineer".
+- **Gateway.** nginx `auth_request` on edge-01 calls the auth service in front of the business services, with separate production and test listeners. It forwards principal, tenant and scopes upstream, never the key ID.
+- **Environments.**
+  - `prod` and `test` are namespaces in the existing k3s cluster.
+  - One auth service serves both. Each key carries its environment (`nw_live_…` / `nw_test_…`), and the production gateway rejects test keys.
+  - Every log event carries `env`, which is also a VictoriaLogs stream field.
+  - Test runs at 1 replica. Measure memory on the free tier, because the VMs already total the manifest's 8 GiB.
+- **Correlation.**
+  - Gateway logs show a redacted key: the environment prefix plus the last 4 characters, e.g. `nw_live_…7Hq2`. This is a clue, not an answer; no key ID or hash prefix appears.
+  - Business logs carry principal and tenant only.
+  - Per-request auth verification logs stay out of the shared index; key lifecycle events appear in the console's audit tab.
+  - Owners hold several active keys in the same environment, so only the hash picks the record.
+  - Learners get the full value from the leaked artifact or from the workload's Secret (`kubectl get secret`), then hash it (`printf '%s' "$KEY" | sha256sum`). The Room may hint at this.
+- **Scenarios.** There are three: one in test and two in production, so about 33% of runs are in test. Each run has 1 or 2 compromised keys, chosen by the seed.
+- **Remediation.** All key actions happen in the console:
+  1. Roll the key with a grace period; the new value is shown once.
+  2. Give the client the new key with standard kubectl: `kubectl -n prod patch secret NAME -p '{"stringData":{"api_key":"…"}}'`, then `kubectl rollout restart`.
+  3. Confirm in the console that the client now uses the new key.
+  4. Revoke the old key.
+
+  Remove the `keys` CLI and `sudo keys rotate`.
+- **Outcomes are judged automatically, with no findings form.** Remove the evidence form and the evidence gate.
+  - **Resolved:** for every compromised key, its replacement is in use by its client, the old key is rejected at the gateway, and this holds for a stable window.
+  - **Failed (wrong key):** the learner rolls, revokes or disables any key outside the compromised keys and their replacements, in either environment, decoys included.
+    - Only audited learner actions count, so a system hiccup can never fail a run.
+    - The Room states this rule up front.
+    - Confirm dialogs name the environment, owner, key name and hash prefix.
+  - **Failed (outage):** a self-inflicted outage in production, meaning a client's key is rejected before the client uses its replacement. In test, outages under 1 minute are allowed, and the disruption time goes in the debrief.
+  - Both outcomes end in a debrief, followed by the existing new-scenario button.
+- **UI.**
+  - **Build approach:**
+    - Build the Room and the key console from components copied and simplified from `/home/adam/projects/floci-ui` (React, Vite, TypeScript; keep its MIT notice).
+    - Compose them following the frontend-design plugin.
+    - Build in a multi-stage Docker build; Python keeps serving the static files.
+    - Bundle Sora and Space Mono locally instead of loading Google Fonts.
+  - **Room:**
+    - The customer's ticket is the hero, and it does not name the environment.
+    - Investigate → Isolate → Remediate is a fixed guide, not a progress tracker.
+    - A side area holds the tools (Logs, Key console, terminal), service health, the outcome, hints, the debrief and the new-scenario button.
+  - **Console:**
+    - floci's app shell with an environment switcher.
+    - A key table with an inspector and an audit tab.
+    - A panel that shows a new key once.
+    - A persistent band in test mode, in a hue distinct from warning amber (proposed teal #2dd4bf).
+  - **Text:** sentence-case labels; monospace only for hashes and IDs.
+- **Infinite play stays.** The new-scenario reset must cover every new component: both namespaces, the auth database and console state.
+
+### Still open (ask the user)
+
+- Which three scenarios, especially the two in production.
+- Proposed but unconfirmed: every compromised key is in use by a live workload, so every run needs roll-with-grace; human keys appear only as decoys.
+- The grace-period choices and exact feedback mechanics, which the user deferred.
+- The split between 1 and 2 compromised keys (50/50 assumed).
+
+### Phases
+
+Each phase needs its own passing check before it counts as done. Phases 1–5 do not depend on the scenario choice.
+
+1. **Gateway and auth (production only):** the auth service, SHA-256 storage, the nginx gateway with redacted-key logging, and actor attribution. Check: unit and PostgreSQL tests, then the local stack. **Done 2026-12-14** (see Completed). Its k3s wiring passed live as v7 on 2026-12-15.
+2. **Test environment:** the test namespace, the `env` field and stream field, the test gateway, seeded target environment and decoys. Measure free-tier memory on a live run.
+3. **Key console:** roll-with-grace, revoke, hash search and audit. Remove the `keys` CLI.
+4. **Evaluator:** the resolved and failed rules plus outage timing. Remove the evidence form and gate.
+5. **Room:** rebuild it on the floci kit.
+6. **Scenarios and probes:** the three scenarios once settled, the reset extended, `tools/live_e2e.py` and `tools/live_new_scenario_probe.py` rewritten, then a live run.
 
 ## Queue
 
-- Open the Room in a browser on a published run and press **Start a new scenario** (mid-incident and from the debrief) to confirm the confirmation dialog, reload and phase label.
-- Republish the API image (through the app rootfs images) to ship the SIGTERM handlers below, then confirm on a live run that replaced `platform-api` and client pods no longer stay `Terminating` for about 30 seconds after a new scenario.
-- A blind human usability study and 35–45-minute open-browser-terminal observation remain unperformed and are separate from the automated acceptance check.
+1. **Redesign phases 2–6** (see Redesign plan). Settle the open questions with the user before phase 6. Phase 2's memory budget: after v7's resets, app-01 had 1157 MiB available, app-02 987, edge-01 708 and data-01 741. Test-namespace pods at 1 replica would add roughly 26 Mi (auth) + 25 Mi (business) + 11 Mi per client.
+2. **Optional:** a blind usability study and 35–45-minute open-browser-terminal observation. These are separate from the automated acceptance check.
 
 ## Handoff rules
 
 - Read the plan and this ledger first.
-- Keep the controller seed, master copy of initial raw keys, and answer map only on `ops-01` at runtime. Distribute initial raw values only to their service binding or the selected leak artifact/Job trace. The new human replacement value is shown to the learner by the Room or CLI; ordinary logs and roster responses contain IDs, never raw secrets.
+- Keep the controller seed, master copy of initial raw keys, and answer map only on `ops-01` at runtime. Distribute initial raw values only to their service binding or the selected leak artifact/Job trace. The new human replacement value is shown to the learner by the Room or CLI. Ordinary logs never contain raw keys; the gateway log shows only a redacted `key_hint`, and roster responses contain IDs and SHA-256 hashes.
 - Do not mark a live playground test or blind run complete until it has actually happened.
+- The user's interaction rules for learners:
+  - no free-text forms or string parsing in the Room;
+  - no custom CLI commands named with domain words (such as `keys`);
+  - key actions go in the console, and everything else uses standard tools.
+- `playground/publish.sh` pushes public images and updates the remote playground. Ask the user before running it.
 
 ## Next actions
 
-1. For another automated Support check, start a fresh run of `incident-lab-2a99a5d5`, copy `tools/live_e2e.py` to `edge-01`, and run it there as root. The runner requires a fresh `ready` Room and prints only IDs and timing.
-2. If a human usability or long browser session check is requested later, run it separately and record the participant's first queries, exact-key choice, completion time and browser terminal behavior. Do not describe that as complete until observed.
+1. Start redesign phase 2 (test environment); its memory budget is in queue item 1. Ask the user before each publish: `playground/publish.sh` pushes public images and updates the playground.
+2. Small follow-ups from the v7 check: give `auth-api` (and `platform-api`) probes a `timeoutSeconds` of 3, and show expiry as a state in the key console (phase 3) so the expired decoy cannot pass for active.
+3. Before phase 6, settle the open scenario questions with the user.
+4. To drive a live Room from a local browser, forward it through edge-01: `labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`.
+5. `tools/live_e2e.py` matches v5 only: it expects `identity-audit` authentication events and `credential_id` fields, which v6 removed. For v6+ use `tools/live_interim_probe.py` until phase 6 rewrites both.
+6. Local checks cannot catch index-readiness gaps: `log_seen()` returns True without a `log_url`, and the local stack has no VictoriaLogs. Consider adding VictoriaLogs to `e2e/local_stack.py` (phase 2 adds the `env` stream field there anyway).
+7. Run a human usability or long browser-session check only on request. Record the participant's first queries, exact-key choice, completion time and browser terminal behavior. Do not describe that as complete until observed.

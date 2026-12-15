@@ -13,9 +13,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.mark.parametrize("module,env", [
     ("lab.client", {"SERVICE_NAME": "catalog", "API_URL": "http://127.0.0.1:9"}),
-    ("lab.identity", {"DATABASE_URL": "postgresql://invalid@127.0.0.1:9/none",
-                      "KEY_PEPPER": "test-pepper-with-enough-entropy-123",
+    ("lab.business", {"DATABASE_URL": "postgresql://invalid@127.0.0.1:9/none",
                       "LAB_ADMIN_TOKEN": "test-admin-token", "PORT": "0"}),
+    ("lab.auth", {"DATABASE_URL": "postgresql://invalid@127.0.0.1:9/none",
+                  "LAB_ADMIN_TOKEN": "test-admin-token", "PORT": "0"}),
 ])
 def test_pod_processes_exit_cleanly_on_sigterm(module, env):
     # A process killed by an unhandled SIGTERM reports -15; the handler turns it into exit 0,

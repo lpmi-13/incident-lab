@@ -10,17 +10,17 @@ A closed-world incident response lab for a five-VM iximiuz Labs `flexbox` playgr
 TEST_DATABASE_URL=postgresql://postgres:labtest@127.0.0.1:55432/labtest .venv/bin/pytest -q
 ```
 
-After `make images`, run `.venv/bin/python e2e/local_stack.py` for a disposable local end-to-end smoke through both baked Nginx routes. It completes one scenario, starts a new one in place, and checks that the old keys and artifact are gone. It uses a temporary Docker network and stops its containers on exit.
+After `make images`, run `.venv/bin/python e2e/local_stack.py` for a disposable local end-to-end smoke through the baked Nginx gateway and Room proxy. It completes one scenario, checks the gateway's redacted access log, starts a new scenario in place, and checks that the old keys and artifact are gone. It uses a temporary Docker network and stops its containers on exit.
 
 For a published end-to-end check, start a fresh run of the owner-only playground, then run the learner-visible probe from `edge-01`:
 
 ```bash
 rtk labctl playground start --as-free-tier-user --safety-disclaimer-consent --quiet incident-lab-2a99a5d5
-rtk labctl cp -m edge-01 tools/live_e2e.py RUN_ID:/tmp/live_e2e.py
-rtk labctl ssh -m edge-01 -u root RUN_ID -- python3 /tmp/live_e2e.py
+rtk labctl cp -m edge-01 tools/live_interim_probe.py RUN_ID:/tmp/live_interim_probe.py
+rtk labctl ssh -m edge-01 -u root RUN_ID -- python3 /tmp/live_interim_probe.py --static
 ```
 
-Replace `RUN_ID` with the ID printed by the first command. The probe discovers evidence from indexed logs, identifies the exact key through `keys` commands, submits it to the Room, rotates the key through the Room API, and waits for healthy completion. It does not inspect private controller state or print raw key values. It checks the log UI route over HTTP; it does not exercise browser interaction or a long open-terminal session. It expects a Support export scenario, so run it on a fresh playground run.
+Replace `RUN_ID` with the ID printed by the first command. `tools/live_interim_probe.py` matches the published lab (v7) and its interim learner path; redesign phase 6 replaces it. With `--static` it first checks that the gateway and index never hold a full key, that gateway lines carry `env`, `key_hint` and `auth_result`, that business audit events carry no key IDs, and that client Secrets hold only `api_key` and `tenant_id`. It then follows the attacker's gateway lines to the business event, hashes the keys in the leaked artifact (and any release trace) to find their records in `keys list`, and submits the evidence. Human keys are rotated through the Room API and service keys with `keys rotate`; the probe then waits for completion. It works on any of the three templates. It does not inspect private controller state or print raw key values. It does not exercise browser interaction or a long open-terminal session. `tools/live_e2e.py` matches only the retired v5 lab.
 
 To check in-place replay on the same run, copy `tools/live_new_scenario_probe.py` to `edge-01` and run it as root. It starts a new scenario through the Room API and waits for the next incident. It then checks that the previous scenario's indexed events, credentials, bindings and release-trace Jobs are gone and that services are healthy.
 
@@ -32,11 +32,17 @@ To check in-place replay on the same run, copy `tools/live_new_scenario_probe.py
 
 For subsequent releases, run `bash playground/publish.sh`. The first run changes the current `branding-...` tag to `v1`; later runs publish `v2`, `v3`, and so on. It builds and pushes all five rootfs images, verifies their public digest reads, pins the new digests, and updates the existing owner-only playground. Pass an explicit `vN` tag to override the increment. If only the remote update fails, retry with `bash playground/publish.sh --sync-remote`. Set `PLAYGROUND_NAME` to target a different existing playground.
 
-The manifest asks for five 1-vCPU VMs and 8 GiB total RAM, matching the locally measured Break Team substrate. `ops-01` has `noSSH: true`. The log index contains gateway, diagnostic, and application events; controller state and controller logs are kept outside it. The PostgreSQL audit table is append-only and remains outside app pods.
+The manifest asks for five 1-vCPU VMs and 8 GiB total RAM, matching the locally measured Break Team substrate. `ops-01` has `noSSH: true`. The log index contains gateway, diagnostic, and application events; controller state and controller logs are kept outside it. The PostgreSQL audit tables are append-only and remain outside app pods.
+
+## API, keys and gateway
+
+- **Key service** (`lab/auth.py`, Deployment `auth-api`, NodePort 30081) follows Unkey's key lifecycle: create, verify, roll with an optional grace period after which the old key expires, and revoke. A key looks like `nw_live_…` (production) or `nw_test_…` (test) and is stored only as its hex SHA-256, so `printf '%s' "$KEY" | sha256sum` finds its record. Verification returns Unkey-style codes (`VALID`, `NOT_FOUND`, `REVOKED`, `EXPIRED`, `WRONG_ENVIRONMENT`) and writes nothing to the shared log index. Each key change goes to the append-only `key_events` table with its actor: `system`, a named `engineer`, or the `learner`.
+- **Gateway** (Nginx on `edge-01`) checks every `/v1/` call with `auth_request` against the key service. It forwards only the principal, tenant, scopes and environment to the business API. It does not forward the key or its ID. Its access log records a redacted key (`nw_live_...7Hq2`) and the verification result.
+- **Business API** (`lab/business.py`, Deployment `platform-api`, NodePort 30080) acts on the identity the gateway forwards. Its `platform-audit` events name the principal and tenant, never a key. The four service clients reach it through the gateway (`api-gateway` Service → `edge-01`) with the `api_key` in their Kubernetes Secret.
 
 ## Learner path
 
-Open the Room tab and keep the edge terminal open for the platform session. The incident starts automatically after service checks. In the Room and log browser, compare successful actions, follow a request ID to its credential, trace artifact access and effective privilege, then submit the exact credential and event IDs. Once the evidence is accepted, inspect the credential in the Room and rotate a human key there; save the replacement value shown by the Room. An in-use service key requires `sudo keys rotate ID` in the edge terminal; that command updates its Kubernetes binding and verifies the replacement before revoking the old key. The edge terminal also offers optional `sudo keys list`, `show`, and `history` commands for deeper inspection. The app and data machines remain part of the system but have no learner terminal tabs.
+Open the Room tab and keep the edge terminal open for the platform session. The incident starts automatically after service checks. In the Room and log browser, compare successful actions and follow a request ID to the gateway record, which shows only a redacted key. Find where the full key leaked, hash it, and match the hash in `sudo keys list` to get the exact key ID; `sudo keys history ID` shows its privilege changes. Then submit the key and event IDs. (Interim: redesign phases 3–5 replace the `keys` CLI, the evidence form and this Room.) Once the evidence is accepted, inspect the credential in the Room and rotate a human key there; save the replacement value shown by the Room. An in-use service key requires `sudo keys rotate ID` in the edge terminal; that command updates its Kubernetes binding and verifies the replacement before revoking the old key. The edge terminal also offers optional `sudo keys list`, `show`, and `history` commands for deeper inspection. The app and data machines remain part of the system but have no learner terminal tabs.
 
 The room reveals the seed and answer chain only after success or explicit exercise end. The [ledger](LEDGER.md) records completed work and remaining validation.
 

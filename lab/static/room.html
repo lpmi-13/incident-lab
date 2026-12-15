@@ -30,10 +30,10 @@
       <h2 id="path-title">Follow the lead</h2>
       <ol>
         <li><strong>Compare the activity.</strong> The link opens a filtered log search. Look for a request that stands out among successful actions.</li>
-        <li><strong>Trace the request.</strong> Copy its <code>request_id</code> and search that value to find the authentication event. Use its <code>credential_id</code> to look for related artifact access and privilege history.</li>
+        <li><strong>Trace the request.</strong> Copy its <code>request_id</code> and search that value to find the gateway record, which shows a redacted key. Find where the full key leaked, hash it with <code>printf '%s' "$KEY" | sha256sum</code>, and match the hash in <code>sudo keys list</code>.</li>
         <li><strong>Check and contain.</strong> Submit the event IDs below. Inspect the identified key in this Room, then rotate a human key here or an in-use service key in the edge terminal.</li>
       </ol>
-      <p class="small">Search examples: <code>request_id:"VALUE"</code> or <code>credential_id:"VALUE"</code>. Routine privileged actions and rejected requests are present too.</p>
+      <p class="small">Search examples: <code>request_id:"VALUE"</code> or <code>key_hint:"VALUE"</code>. Routine privileged actions and rejected requests are present too.</p>
     </section>
 
     <details class="card full" id="submit-panel">

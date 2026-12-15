@@ -29,7 +29,7 @@ def main():
         credentials = json.loads(secrets_path.read_text())
     else:
         credentials = {name: secrets.token_urlsafe(32) for name in
-                       ("db_password", "key_pepper", "admin_token", "k3s_join", "k3s_admin")}
+                       ("db_password", "admin_token", "k3s_join", "k3s_admin")}
         write("credentials.json", json.dumps(credentials, indent=2))
     if args.rotate_admin_token:
         credentials["admin_token"] = secrets.token_urlsafe(32)
@@ -39,7 +39,7 @@ def main():
           "CREATE DATABASE incident_lab OWNER lab_app;\n")
     write("edge.env", "LAB_ADMIN_TOKEN=" + c["admin_token"] + "\n")
     write("ops.env", "LAB_ADMIN_TOKEN=" + c["admin_token"] + "\n"
-          "APP_URL=http://app-01:30080\nEDGE_URL=http://edge-01\n"
+          "APP_URL=http://app-01:30080\nAUTH_URL=http://app-01:30081\nEDGE_URL=http://edge-01\n"
           "DIAGNOSTICS_URL=http://edge-01:8090\n")
     write("admin-token", c["admin_token"] + "\n")
     server = {"token": c["k3s_join"], "node-name": "app-01", "node-ip": "172.16.0.11",
@@ -61,14 +61,13 @@ def main():
     secret = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "api-config",
                 "namespace": "incident-lab"}, "type": "Opaque", "stringData": {
                     "DATABASE_URL": "postgresql://lab_app:" + c["db_password"] + "@postgres:5432/incident_lab",
-                    "KEY_PEPPER": c["key_pepper"], "LAB_ADMIN_TOKEN": c["admin_token"]}}
+                    "LAB_ADMIN_TOKEN": c["admin_token"]}}
     write("api-secret.json", json.dumps(secret, indent=2))
     clients = []
     for service in ("checkout", "invoice", "catalog", "export"):
         binding = {"apiVersion": "v1", "kind": "Secret",
                    "metadata": {"name": service + "-key", "namespace": "incident-lab"},
-                   "type": "Opaque", "stringData": {"secret": "unbound", "tenant_id": "unbound",
-                                                 "credential_id": "unbound"}}
+                   "type": "Opaque", "stringData": {"api_key": "unbound", "tenant_id": "unbound"}}
         write("bindings/" + service + ".json", json.dumps(binding, indent=2))
         clients.append({"apiVersion": "apps/v1", "kind": "Deployment",
                         "metadata": {"name": service, "namespace": "incident-lab"},
@@ -80,7 +79,8 @@ def main():
                                                                        "image": "registry.incident.internal/api:1.0.0",
                                                                        "imagePullPolicy": "Never",
                                                                        "command": ["python", "-m", "lab.client"],
-                                                                       "env": [{"name": "SERVICE_NAME", "value": service}],
+                                                                       "env": [{"name": "SERVICE_NAME", "value": service},
+                                                               {"name": "API_URL", "value": "http://api-gateway"}],
                                                                        "volumeMounts": [{"name": "binding", "mountPath": "/run/binding", "readOnly": True}],
                                                                        "resources": {"requests": {"cpu": "10m", "memory": "32Mi"},
                                                                                      "limits": {"memory": "96Mi"}}}],

@@ -1,16 +1,74 @@
+# Production API gateway: every /v1/ call is verified by the key service before it reaches the
+# business API, which receives the principal, tenant and scopes but never the key or its ID.
 server {
     listen 80;
     access_log /var/log/nginx/access.log incident;
     client_max_body_size 64k;
+    set $lab_auth_result "-";
+
     location /diagnostics/ {
         proxy_pass http://127.0.0.1:8090;
         proxy_set_header X-Request-ID $lab_request_id;
     }
-    location / {
-        proxy_pass http://app-01:30080;
-        proxy_set_header X-Request-ID $lab_request_id;
+
+    location = /healthz {
+        proxy_pass http://app-01:30080/healthz;
+    }
+
+    location = /_verify {
+        internal;
+        proxy_method GET;
+        proxy_pass http://app-01:30081/v1/verify;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
         proxy_set_header Authorization $http_authorization;
-        proxy_set_header X-Client-Label $http_x_client_label;
+        proxy_set_header X-Gateway-Env prod;
+        proxy_set_header X-Request-ID $lab_request_id;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 5s;
+    }
+
+    location /v1/ {
+        auth_request /_verify;
+        auth_request_set $lab_auth_result $upstream_http_x_auth_result;
+        auth_request_set $auth_principal $upstream_http_x_principal_id;
+        auth_request_set $auth_tenant $upstream_http_x_tenant_id;
+        auth_request_set $auth_scopes $upstream_http_x_scopes;
+        # auth_request turns any key-service failure into 500; the business API's own errors pass
+        # through untouched, and only a connection failure to it becomes 502 or 504.
+        error_page 401 = @invalid_key;
+        error_page 500 = @auth_unavailable;
+        error_page 502 504 = @upstream_unavailable;
+        proxy_pass http://app-01:30080;
+        proxy_set_header Authorization "";
+        proxy_set_header X-Request-ID $lab_request_id;
+        proxy_set_header X-Principal-ID $auth_principal;
+        proxy_set_header X-Tenant-ID $auth_tenant;
+        proxy_set_header X-Scopes $auth_scopes;
+        proxy_set_header X-Env prod;
         proxy_read_timeout 10s;
+    }
+
+    location @invalid_key {
+        default_type application/json;
+        add_header X-Request-ID $lab_request_id always;
+        return 401 '{"error":"invalid_key"}';
+    }
+
+    location @auth_unavailable {
+        default_type application/json;
+        add_header X-Request-ID $lab_request_id always;
+        return 503 '{"error":"key_service_unavailable"}';
+    }
+
+    location @upstream_unavailable {
+        default_type application/json;
+        add_header X-Request-ID $lab_request_id always;
+        return 502 '{"error":"upstream_unavailable"}';
+    }
+
+    location / {
+        default_type application/json;
+        return 404 '{"error":"not_found"}';
     }
 }

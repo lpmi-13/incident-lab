@@ -66,6 +66,26 @@ def wait_for(url, seconds=40):
     raise RuntimeError("service did not become ready: " + url)
 
 
+def check_gateway_log(state):
+    """The real Nginx gateway logs a redacted key and the auth verdict, never a full key."""
+    lines = [json.loads(line) for line in
+             docker("exec", PREFIX + "edge", "cat", "/var/log/nginx/access.log").splitlines()]
+    target = next(c for c in state["credentials"] if c["credential_id"] == state["target_ids"][0])
+    hint = "nw_live_..." + target["secret"][-4:]
+    attack = [line for line in lines if line["source_label"] == state["source_label"]]
+    assert attack and all(line["key_hint"] == hint for line in attack), attack[:2]
+    assert any(line["key_hint"] == hint and line["auth_result"] == "REVOKED" for line in lines)
+    assert {line["env"] for line in lines} == {"prod"}
+    secrets = [c["secret"] for c in state["credentials"]]
+    raw = json.dumps(lines)
+    assert not any(secret in raw for secret in secrets)
+    assert not any(c["credential_id"] in raw for c in state["credentials"])
+    # Neither service puts a key, or the key ID behind a business call, on its own output.
+    app_output = docker("logs", PREFIX + "app")
+    assert not any(secret in app_output for secret in secrets)
+    assert '"credential_id"' not in app_output
+
+
 def main():
     dsn = "postgresql://postgres:labtest@127.0.0.1:55433/labtest"
     success = False
@@ -84,13 +104,15 @@ def main():
                 time.sleep(0.3)
         else:
             raise RuntimeError("PostgreSQL did not become ready")
+        # One container plays app-01's two NodePorts: the business API and the key service.
+        app_command = "PORT=30081 python -m lab.auth & PORT=30080 exec python -m lab.business"
         start("app", "--network", NETWORK, "--network-alias", "app-01",
-              "-p", "127.0.0.1:53080:30080",
+              "-p", "127.0.0.1:53080:30080", "-p", "127.0.0.1:53081:30081",
               "-e", "DATABASE_URL=postgresql://postgres:labtest@data-01:5432/labtest",
-              "-e", "KEY_PEPPER=" + CREDS["key_pepper"],
-              "-e", "LAB_ADMIN_TOKEN=" + CREDS["admin_token"], "-e", "PORT=30080",
-              "registry.incident.internal/api:1.0.0")
+              "-e", "LAB_ADMIN_TOKEN=" + CREDS["admin_token"],
+              "--entrypoint", "/bin/sh", "registry.incident.internal/api:1.0.0", "-c", app_command)
         wait_for("http://127.0.0.1:53080/healthz")
+        wait_for("http://127.0.0.1:53081/healthz")
         edge_command = ("export PYTHONPATH=/opt/incident-lab; "
                         "python3 -m lab.diagnostics & exec nginx -g 'daemon off;'")
         start("edge", "--network", NETWORK, "--network-alias", "edge-01",
@@ -106,7 +128,8 @@ def main():
                        "exec nginx -g 'daemon off;'")
         start("ops", "--network", NETWORK, "--network-alias", "ops-01",
               "-p", "127.0.0.1:58081:8080", "--user", "root",
-              "-e", "APP_URL=http://app-01:30080", "-e", "EDGE_URL=http://edge-01",
+              "-e", "APP_URL=http://app-01:30080", "-e", "AUTH_URL=http://app-01:30081",
+              "-e", "EDGE_URL=http://edge-01",
               "-e", "DIAGNOSTICS_URL=http://edge-01:8090",
               "-e", "LAB_ADMIN_TOKEN=" + CREDS["admin_token"], "-e", "KUBECONFIG=",
               "-e", "LOG_URL=", "-e", "LOG_STORAGE_PATH=", "-e", "MANIFEST_DIR=",
@@ -143,6 +166,7 @@ def main():
         rotated = get("http://127.0.0.1:58081" + credential_path + "/rotate",
                       method="POST", payload={})[1]
         assert rotated["state"] == "revoked" and rotated["replacement_id"]
+        assert rotated["replacement_secret"].startswith("nw_live_")
         deadline = time.time() + 15
         while time.time() < deadline:
             status = get("http://127.0.0.1:58081/api/status")[1]
@@ -151,12 +175,13 @@ def main():
             time.sleep(0.5)
         else:
             raise RuntimeError("containment did not pass")
+        check_gateway_log(state)
 
         # Infinite play: a new scenario replaces the identity world and artifacts in place.
         bystander = next(c for c in state["credentials"]
                          if c["credential_id"] not in state["target_ids"]
                          and c.get("state", "active") == "active" and not c.get("expires_at"))
-        assert edge_status("/v1/auth/check", bystander["secret"]) == 200
+        assert edge_status("/v1/whoami", bystander["secret"]) == 200
         assert edge_status("/diagnostics/" + state["artifact_id"]) == 200
         status, queued = get("http://127.0.0.1:58081/api/scenarios", method="POST", payload={})
         assert status == 202 and queued["phase"] == "provisioning" and queued["scenario_number"] == 2
@@ -170,12 +195,12 @@ def main():
             raise RuntimeError("the new scenario did not reach its incident")
         fresh = json.loads(docker("exec", PREFIX + "ops", "cat", "/tmp/cil-private.json"))
         assert fresh["seed"] != state["seed"] and fresh["scenario_number"] == 2
-        assert edge_status("/v1/auth/check", bystander["secret"]) == 401
+        assert edge_status("/v1/whoami", bystander["secret"]) == 401
         assert edge_status("/diagnostics/" + state["artifact_id"]) == 404
         assert edge_status("/diagnostics/" + fresh["artifact_id"]) == 200
         assert get("http://127.0.0.1:58081/api/preflight")[1]["ready"]
-        print("Local stack passed: Room, both Nginx routes, artifact, real attack, UI rotation, "
-              "evaluator, and a new " + fresh["template"] + " scenario in place")
+        print("Local stack passed: Room, the auth_request gateway and its redacted log, artifact, "
+              "real attack, UI rotation, evaluator, and a new " + fresh["template"] + " scenario in place")
         success = True
     finally:
         if not success:

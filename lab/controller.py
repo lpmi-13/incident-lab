@@ -27,15 +27,34 @@ def utcnow():
     return datetime.now(timezone.utc)
 
 
+KEY_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+SYSTEM = ("system", None)
+LEARNER = ("learner", None)
+
+
 def derive(seed: bytes, label: str) -> str:
-    return "cil_" + hmac.new(seed, label.encode(), hashlib.sha256).hexdigest()
+    """A production key, in the auth service's format, derived from the scenario seed."""
+    number = int.from_bytes(hmac.new(seed, label.encode(), hashlib.sha256).digest(), "big")
+    chars = []
+    for _ in range(32):
+        number, digit = divmod(number, len(KEY_ALPHABET))
+        chars.append(KEY_ALPHABET[digit])
+    return "nw_live_" + "".join(chars)
+
+
+def key_hash(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
 
 
 def call(base: str, path: str, *, method="GET", data=None, token=None, secret=None, request_id=None,
-         client_label=None):
+         client_label=None, actor=None):
     headers = {"Content-Type": "application/json"}
     if token:
         headers["X-Lab-Admin"] = token
+    if actor:
+        headers["X-Actor-Kind"] = actor[0]
+        if actor[1]:
+            headers["X-Actor-Name"] = actor[1]
     if secret:
         headers["Authorization"] = "Bearer " + secret
     if request_id:
@@ -44,12 +63,18 @@ def call(base: str, path: str, *, method="GET", data=None, token=None, secret=No
         headers["X-Client-Label"] = client_label
     body = json.dumps(data).encode() if data is not None else None
     req = Request(base + path, data=body, method=method, headers=headers)
+
+    def decode(raw):
+        try:
+            return json.loads(raw or b"{}")
+        except ValueError:
+            return {}  # Error pages from a proxy are not JSON; the status is what matters.
+
     try:
         with urlopen(req, timeout=5) as response:
-            raw = response.read()
-            return response.status, json.loads(raw or b"{}"), dict(response.headers)
+            return response.status, decode(response.read()), dict(response.headers)
     except HTTPError as exc:
-        return exc.code, json.loads(exc.read() or b"{}"), dict(exc.headers)
+        return exc.code, decode(exc.read()), dict(exc.headers)
 
 
 def make_scenario(seed: bytes, template="support_export", two_key=False) -> dict:
@@ -131,6 +156,8 @@ def make_scenario(seed: bytes, template="support_export", two_key=False) -> dict
             "principals": principals, "credentials": credentials, "target_ids": target_ids,
             "privilege_scopes": privilege_scopes, "operation": operation,
             "timing_jitter": rng.randint(0, 25),
+            # A colleague with no part in the incident makes the routine key changes.
+            "engineer": rng.choice(principals[4:7])["display_name"],
             "source_label": "simulated-client-" + hmac.new(seed, b"source", hashlib.sha256).hexdigest()[:8],
             "bindings": bindings,
             "maintenance": {"credential_id": maintenance_id, "grant_done": False,
@@ -146,7 +173,7 @@ NAMESPACE = "incident-lab"
 # Every Kubernetes object a scenario creates carries this label so a reset can remove it.
 SCENARIO_LABEL = "incident-lab/scenario-artifact"
 # Restarted on reset so `kubectl logs` starts clean and clients load their new bindings at once.
-RESTART_ON_RESET = ("platform-api", "checkout", "invoice", "catalog", "export")
+RESTART_ON_RESET = ("auth-api", "platform-api", "checkout", "invoice", "catalog", "export")
 
 
 def choose_variant(seed: bytes) -> tuple[str, bool]:
@@ -157,12 +184,14 @@ def choose_variant(seed: bytes) -> tuple[str, bool]:
 
 
 class Controller:
-    def __init__(self, *, app_url, edge_url, diagnostics_url, admin_token, state_path,
+    def __init__(self, *, app_url, auth_url, edge_url, diagnostics_url, admin_token, state_path,
                  baseline_seconds=0, retry_seconds=30, stable_seconds=15, log_url=None,
                  kubeconfig=None, template="support_export", two_key=False, seed=None,
                  log_storage=None, log_service="victoria-logs", manifest_dir=None,
                  log_flush_seconds=3, provision_retry_seconds=5):
-        self.app_url, self.edge_url, self.diagnostics_url = app_url, edge_url, diagnostics_url
+        # app_url is the business API; auth_url is the key service; edge_url is the gateway.
+        self.app_url, self.auth_url = app_url, auth_url
+        self.edge_url, self.diagnostics_url = edge_url, diagnostics_url
         self.admin_token = admin_token
         self.log_url = log_url
         self.kubeconfig = kubeconfig
@@ -203,6 +232,22 @@ class Controller:
     def key(self, credential_id):
         return next(c for c in self.state["credentials"] if c["credential_id"] == credential_id)
 
+    def engineer(self):
+        return ("engineer", self.state["engineer"])
+
+    def roster(self):
+        status, result, _ = call(self.auth_url, "/v1/keys", token=self.admin_token)
+        if status != 200:
+            raise RuntimeError("key roster unavailable")
+        return {row["credential_id"]: row for row in result["keys"]}
+
+    @staticmethod
+    def service_usage(actual):
+        # A key's last use is its last successful verification at the gateway.
+        return [{"credential_id": cid, "principal_id": row["principal_id"],
+                 "last_success": row["last_used_at"]}
+                for cid, row in actual.items() if row["kind"] == "service"]
+
     def kubectl(self, *args, stdin=None, timeout=20):
         env = {**os.environ, "KUBECONFIG": self.kubeconfig}
         try:
@@ -221,8 +266,9 @@ class Controller:
             bindings.append({"apiVersion": "v1", "kind": "Secret",
                              "metadata": {"name": service + "-key", "namespace": NAMESPACE},
                              "type": "Opaque",
-                             "stringData": {"secret": key["secret"], "tenant_id": tenant,
-                                            "credential_id": cid}})
+                             # Only what the client needs: no key ID, so finding the key's
+                             # record still takes its hash.
+                             "stringData": {"api_key": key["secret"], "tenant_id": tenant}})
         # Apply rather than patch, so a binding deleted during the last scenario is recreated.
         self.kubectl("apply", "-f", "-", stdin=json.dumps(
             {"apiVersion": "v1", "kind": "List", "items": bindings}).encode())
@@ -239,11 +285,15 @@ class Controller:
         if reset:
             self.clear_scenario_artifacts()
             self.restore_workloads()
-        status, _, _ = call(self.app_url, "/internal/bootstrap", method="POST", token=self.admin_token,
-                            data={**{k: self.state[k] for k in ("tenants", "principals", "credentials")},
+        status, _, _ = call(self.auth_url, "/internal/bootstrap", method="POST", token=self.admin_token,
+                            data={**{k: self.state[k] for k in ("principals", "credentials")},
                                   "replace": True})
         if status != 200:
-            raise RuntimeError("identity bootstrap failed")
+            raise RuntimeError("key bootstrap failed")
+        status, _, _ = call(self.app_url, "/internal/bootstrap", method="POST", token=self.admin_token,
+                            data={"tenants": self.state["tenants"], "replace": True})
+        if status != 200:
+            raise RuntimeError("business bootstrap failed")
         if self.kubeconfig:
             self.bind_services(restart=reset)
         if reset:
@@ -368,7 +418,9 @@ class Controller:
         context = self.state.get("context_event_ids", [])
         if not context or not all(evidence.get(name) for name in ("action", "leak", "privilege")):
             return False
-        event_ids = [*context, evidence["action"], evidence["leak"], *evidence["privilege"]]
+        # Scope grants are key lifecycle events: the key service keeps them in its own audit
+        # (key_events) and never ships them to the shared index, so they are not waited on here.
+        event_ids = [*context, evidence["action"], evidence["leak"]]
         if evidence.get("trace"):
             event_ids.append(evidence["trace"])
         return all(self.log_seen(event_id, "event_id") for event_id in event_ids)
@@ -399,7 +451,8 @@ class Controller:
 
     def preflight_checks(self):
         checks = {}
-        checks["credential_api"] = call(self.app_url, "/healthz")[0] == 200
+        checks["key_api"] = call(self.auth_url, "/healthz")[0] == 200
+        checks["business_api"] = call(self.app_url, "/healthz")[0] == 200
         checks["diagnostics"] = call(self.diagnostics_url, "/healthz")[0] == 200
         sample = self.state["credentials"][0]
         request_id = uuid.uuid4().hex
@@ -407,13 +460,11 @@ class Controller:
                                           secret=sample["secret"], request_id=request_id)[0] == 200
         checks["log_ingestion"] = self.log_seen(request_id)
         if self.kubeconfig:
-            health_status, health, _ = call(self.app_url, "/admin/service-health",
-                                            token=self.admin_token)
-            roster_status, roster, _ = call(self.app_url, "/admin/keys",
-                                            token=self.admin_token)
-            actual = {row["credential_id"]: row for row in roster.get("keys", [])}
-            checks["service_bindings"] = (health_status == 200 and roster_status == 200 and
-                                           self.bindings_healthy(actual, health.get("services", [])))
+            try:
+                actual = self.roster()
+                checks["service_bindings"] = self.bindings_healthy(actual, self.service_usage(actual))
+            except RuntimeError:
+                checks["service_bindings"] = False
         return checks
 
     def start(self):
@@ -421,11 +472,11 @@ class Controller:
             if self.state["phase"] == "ready":
                 privilege_events = []
                 for cid, scope in zip(self.state["target_ids"], self.state["privilege_scopes"]):
-                    status, grant, _ = call(self.app_url, "/internal/grants", method="POST",
-                                            token=self.admin_token,
+                    status, grant, _ = call(self.auth_url, "/internal/grants", method="POST",
+                                            token=self.admin_token, actor=self.engineer(),
                                             data={"credential_id": cid, "scope": scope})
                     if status != 200:
-                        raise RuntimeError("credential API unavailable")
+                        raise RuntimeError("key API unavailable")
                     privilege_events.append(grant["event_id"])
                 self.state["evidence"]["privilege"] = privilege_events
                 self.state["phase"] = "baseline"
@@ -440,8 +491,8 @@ class Controller:
         elapsed = time.time() - datetime.fromisoformat(self.state["started_at"]).timestamp()
         old = self.key(maintenance["credential_id"])
         if elapsed >= 30 and not maintenance["grant_done"]:
-            status, _, _ = call(self.app_url, "/internal/grants", method="POST",
-                                token=self.admin_token,
+            status, _, _ = call(self.auth_url, "/internal/grants", method="POST",
+                                token=self.admin_token, actor=self.engineer(),
                                 data={"credential_id": old["credential_id"], "scope": "credits:write"})
             if status != 200:
                 return
@@ -450,27 +501,20 @@ class Controller:
             self.save()
         if elapsed < 60 or not maintenance["grant_done"] or maintenance["rotation_done"]:
             return
-        if not maintenance["replacement_id"]:
-            status, replacement, _ = call(self.app_url, "/admin/keys/" + old["credential_id"] +
-                                          "/replacement", method="POST", token=self.admin_token)
-            if status != 200:
-                return
-            self.state["credentials"].append({"credential_id": replacement["credential_id"],
-                                              "principal_id": old["principal_id"],
-                                              "name": old["name"] + " replacement",
-                                              "secret": replacement["secret"],
-                                              "scopes": list(old["scopes"]),
-                                              "replaces_id": old["credential_id"]})
-            maintenance["replacement_id"] = replacement["credential_id"]
-            self.save()
-        status, _, _ = call(self.app_url, "/admin/keys/" + old["credential_id"] +
-                            "/revoke", method="POST", token=self.admin_token)
+        # The colleague rolls the key the intended way: a replacement, and a short grace period
+        # before the old key expires on its own.
+        status, replacement, _ = call(self.auth_url, "/v1/keys/" + old["credential_id"] + "/roll",
+                                      method="POST", token=self.admin_token, actor=self.engineer(),
+                                      data={"grace_seconds": 60})
         if status != 200:
-            check_status, record, _ = call(self.app_url, "/admin/keys/" + old["credential_id"],
-                                           token=self.admin_token)
-            if check_status != 200 or record.get("state") != "revoked":
-                return
-        old["state"] = "revoked"
+            return
+        self.state["credentials"].append({"credential_id": replacement["credential_id"],
+                                          "principal_id": old["principal_id"],
+                                          "name": old["name"], "secret": replacement["key"],
+                                          "scopes": list(old["scopes"]),
+                                          "replaces_id": old["credential_id"]})
+        old["expires_at"] = replacement["old_expires_at"]
+        maintenance["replacement_id"] = replacement["credential_id"]
         maintenance["rotation_done"] = True
         self.save()
 
@@ -541,7 +585,8 @@ class Controller:
                 call(self.edge_url, "/v1/orders", method="POST", secret=key["secret"],
                      data={"tenant_id": tenant_id, "amount_cents": 1200}, request_id=uuid.uuid4().hex)
             if index % 7 == 0:
-                call(self.edge_url, "/v1/auth/check", secret="cil_invalid", request_id=uuid.uuid4().hex)
+                unknown = derive(bytes.fromhex(self.state["seed"]), f"unknown{index}")
+                call(self.edge_url, "/v1/whoami", secret=unknown, request_id=uuid.uuid4().hex)
             if index % 11 == 0:
                 privileged = next(c for c in active if "exports:write" in c["scopes"])
                 call(self.edge_url, "/v1/exports", method="POST", secret=privileged["secret"],
@@ -554,6 +599,11 @@ class Controller:
         except (URLError, OSError):
             pass
 
+    def artifact_label(self, credential_id):
+        # Leaks name keys the way configuration does, never by key ID: the record takes a hash.
+        service = next((name for name, cid in self.state["bindings"].items() if cid == credential_id), None)
+        return service.upper() + "_API_KEY" if service else "DEPLOY_API_KEY"
+
     def trigger(self):
         target_ids = self.state["target_ids"]
         template = self.state["template"]
@@ -565,15 +615,17 @@ class Controller:
                        f"X-Request-ID: {uuid.uuid4().hex}\n")
         elif template == "worker_bundle":
             content = "Support bundle " + artifact_id + "\n" + "\n".join(
-                f"service {cid}: {self.key(cid)['secret']}" for cid in target_ids) + "\n"
+                f"{self.artifact_label(cid)}={self.key(cid)['secret']}" for cid in target_ids) + "\n"
         else:
             content = "Verbose release trace " + artifact_id + "\n" + "\n".join(
-                f"credential {cid}: {self.key(cid)['secret']}" for cid in target_ids) + "\n"
-        expired_sample = next(c for c in self.state["credentials"] if c.get("expires_at"))
+                f"+ export {self.artifact_label(cid)}={self.key(cid)['secret']}"
+                for cid in target_ids) + "\n"
+        # The seeded expired key, not one still inside a grace period after a roll.
+        expired_sample = next(c for c in self.state["credentials"] if c.get("expires_at")
+                              and datetime.fromisoformat(c["expires_at"]) <= utcnow())
         content += f"Prior expired sample: {expired_sample['secret']}\n"
         status, _, _ = call(self.diagnostics_url, "/internal/artifacts/" + artifact_id,
-                            method="PUT", token=self.admin_token,
-                            data={"content": content, "credential_ids": target_ids})
+                            method="PUT", token=self.admin_token, data={"content": content})
         if status != 200:
             raise RuntimeError("artifact creation failed")
         status, leak, headers = call(self.edge_url, "/diagnostics/" + artifact_id,
@@ -638,7 +690,7 @@ class Controller:
         if credential_id not in self.state["target_ids"]:
             return 404, {"error": "credential_not_in_accepted_evidence"}
         try:
-            status, row, _ = call(self.app_url, "/admin/keys/" + credential_id,
+            status, row, _ = call(self.auth_url, "/v1/keys/" + credential_id,
                                   token=self.admin_token)
         except (URLError, OSError):
             return 503, {"error": "credential_unavailable"}
@@ -659,40 +711,41 @@ class Controller:
             return 409, {"error": "credential_not_active"}
         rotations = self.state.setdefault("human_rotations", {})
         replacement = rotations.get(credential_id)
+        owner = self.key(credential_id)["principal_id"]
         try:
             if replacement:
-                status, current, _ = call(self.app_url, "/admin/keys/" + replacement["credential_id"],
+                status, current, _ = call(self.auth_url, "/v1/keys/" + replacement["credential_id"],
                                            token=self.admin_token)
                 if status != 200 or current.get("state") != "active":
                     replacement = None
             if not replacement:
-                status, replacement, _ = call(self.app_url, "/admin/keys/" + credential_id +
-                                               "/replacement", method="POST", token=self.admin_token)
+                status, replacement, _ = call(self.auth_url, "/v1/keys/" + credential_id + "/roll",
+                                               method="POST", token=self.admin_token, actor=LEARNER,
+                                               data={})
                 if status != 200:
                     return 503, {"error": "replacement_unavailable"}
                 rotations[credential_id] = replacement
                 self.save()
-            status, identity, _ = call(self.edge_url, "/v1/auth/check",
-                                       secret=replacement["secret"])
-            if status != 200 or identity.get("credential_id") != replacement["credential_id"]:
+            status, identity, _ = call(self.edge_url, "/v1/whoami", secret=replacement["key"])
+            if status != 200 or identity.get("principal_id") != owner:
                 return 503, {"error": "replacement_unavailable"}
             if row["state"] == "active":
-                status, _, _ = call(self.app_url, "/admin/keys/" + credential_id + "/revoke",
-                                     method="POST", token=self.admin_token)
+                status, _, _ = call(self.auth_url, "/v1/keys/" + credential_id + "/revoke",
+                                     method="POST", token=self.admin_token, actor=LEARNER)
                 if status != 200:
-                    status, current, _ = call(self.app_url, "/admin/keys/" + credential_id,
+                    status, current, _ = call(self.auth_url, "/v1/keys/" + credential_id,
                                                token=self.admin_token)
                     if status != 200 or current.get("state") != "revoked":
                         return 503, {"error": "revocation_unavailable"}
-            old_status, _, _ = call(self.edge_url, "/v1/auth/check", secret=self.key(credential_id)["secret"])
-            new_status, _, _ = call(self.edge_url, "/v1/catalog", secret=replacement["secret"])
+            old_status, _, _ = call(self.edge_url, "/v1/whoami", secret=self.key(credential_id)["secret"])
+            new_status, _, _ = call(self.edge_url, "/v1/catalog", secret=replacement["key"])
             if old_status != 401 or new_status != 200:
                 return 503, {"error": "rotation_verification_unavailable"}
         except (URLError, OSError):
             return 503, {"error": "rotation_unavailable"}
         return 200, {"credential_id": credential_id, "state": "revoked",
                      "replacement_id": replacement["credential_id"],
-                     "replacement_secret": replacement["secret"]}
+                     "replacement_secret": replacement["key"]}
 
     def bindings_healthy(self, actual, services):
         recent = {row["credential_id"]: row["last_success"] for row in services}
@@ -709,7 +762,8 @@ class Controller:
                 return False
         return True
 
-    def service_binding_uses(self, service, credential_id):
+    def service_binding_uses(self, service, expected_hash, principal_id):
+        """True if the service's Secret holds the key with this hash and the gateway accepts it."""
         if not self.kubeconfig:
             return False
         env = {**os.environ, "KUBECONFIG": self.kubeconfig}
@@ -717,16 +771,18 @@ class Controller:
             output = subprocess.run(
                 ["kubectl", "-n", "incident-lab", "get", "secret", service + "-key", "-o", "json"],
                 env=env, capture_output=True, check=True, timeout=10).stdout
-            values = json.loads(output)["data"]
-            bound_id = base64.b64decode(values["credential_id"], validate=True).decode()
-            bound_secret = base64.b64decode(values["secret"], validate=True).decode()
-            if bound_id != credential_id:
+            bound_key = base64.b64decode(json.loads(output)["data"]["api_key"], validate=True).decode()
+            if key_hash(bound_key) != expected_hash:
                 return False
-            status, identity, _ = call(self.edge_url, "/v1/auth/check", secret=bound_secret)
-            return status == 200 and identity.get("credential_id") == credential_id
+            status, identity, _ = call(self.edge_url, "/v1/whoami", secret=bound_key)
+            return status == 200 and identity.get("principal_id") == principal_id
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired,
                 KeyError, ValueError, UnicodeDecodeError):
             return False
+
+    @staticmethod
+    def expired(row):
+        return bool(row["expires_at"]) and datetime.fromisoformat(row["expires_at"]) <= utcnow()
 
     @staticmethod
     def used_after(stamp, revoked_at, *, recent=False):
@@ -747,15 +803,12 @@ class Controller:
         if self.state["phase"] != "incident":
             return {"passed": False, "facts": ["incident has not begun"]}
         try:
-            status, roster, _ = call(self.app_url, "/admin/keys", token=self.admin_token)
-            if status != 200:
-                raise RuntimeError("roster unavailable")
-            actual = {r["credential_id"]: r for r in roster["keys"]}
+            actual = self.roster()
             facts = []
             service_targets = []
             for old_id in self.state["target_ids"]:
                 old = self.key(old_id)
-                s1, _, _ = call(self.edge_url, "/v1/auth/check", secret=old["secret"])
+                s1, _, _ = call(self.edge_url, "/v1/whoami", secret=old["secret"])
                 old_row = actual[old_id]
                 if s1 != 401 or old_row["state"] != "revoked":
                     facts.append("an exposed old key is still accepted")
@@ -768,8 +821,7 @@ class Controller:
                 replacements = [row for cid, row in actual.items()
                                 if cid in lineage - {old_id} and row["state"] == "active"
                                 and row["principal_id"] == old_row["principal_id"]
-                                and (not row["expires_at"] or
-                                     datetime.fromisoformat(row["expires_at"]) > utcnow())
+                                and not self.expired(row)
                                 and set(old_row["scopes"]).issubset(set(row["scopes"]))]
                 if old_row["kind"] == "human":
                     if not any(self.used_after(row["last_used_at"], old_row["revoked_at"])
@@ -779,20 +831,13 @@ class Controller:
                     service = next((name for name, cid in self.state["bindings"].items()
                                     if cid == old_id), None)
                     service_targets.append((service, old_row, replacements))
-            if service_targets:
-                health_status, health, _ = call(self.app_url, "/admin/service-health", token=self.admin_token)
-                if health_status != 200:
-                    raise RuntimeError("service health unavailable")
-                recent = {row["credential_id"]: row for row in health["services"]}
-                for service, old_row, replacements in service_targets:
-                    if not service or not any(
-                        self.service_binding_uses(service, row["credential_id"])
-                        and (usage := recent.get(row["credential_id"]))
-                        and usage["principal_id"] == old_row["principal_id"]
-                        and self.used_after(usage["last_success"], old_row["revoked_at"], recent=True)
-                        for row in replacements
-                    ):
-                        facts.append("a replacement service key is not in use by its application")
+            for service, old_row, replacements in service_targets:
+                if not service or not any(
+                    self.service_binding_uses(service, row["key_hash"], old_row["principal_id"])
+                    and self.used_after(row["last_used_at"], old_row["revoked_at"], recent=True)
+                    for row in replacements
+                ):
+                    facts.append("a replacement service key is not in use by its application")
             remediated = not facts
             if not remediated or not self.state.get("evidence_accepted"):
                 self.state["stable_since"] = None
@@ -815,7 +860,7 @@ class Controller:
         phase = self.state["phase"]
         lead = {
             "support_export": ("A colleague noticed export activity from an unfamiliar client and wants a second opinion.",
-                               "Compare successful tenant exports, then follow a request ID into authentication."),
+                               "Compare successful tenant exports, then follow a request ID to the gateway."),
             "worker_bundle": ("A colleague noticed an unusually large tenant export and wants a second opinion.",
                               "Compare successful tenant exports and check the row count."),
             "release_trace": ("A colleague noticed an unusually large credit approval and wants a second opinion.",
@@ -828,7 +873,7 @@ class Controller:
                   "logs_ready": bool(self.state.get("logs_ready")),
                   "evidence_accepted": bool(self.state.get("evidence_accepted")),
                   "lead": {"message": lead[0], "instruction": lead[1],
-                           "query": f"stream:identity-audit event:{event} outcome:success"},
+                           "query": f"stream:platform-audit event:{event} outcome:success"},
                   "session_notice": "Free-tier sessions may end after 20 minutes without an open platform terminal."}
         if phase == "incident":
             result["verification"] = self.state.get("last_verification", {"passed": False, "facts": ["verification pending"]})
@@ -891,7 +936,7 @@ class Handler(BaseHTTPRequestHandler):
                           "worker_bundle": "Inspect worker logs and support bundle access near the bulk job.",
                           "release_trace": "Inspect deployment Job traces and artifact access near the first unusual credit."}[self.controller.state["template"]]
             hints = ["Compare privileged actions against normal activity.",
-                     "Follow request IDs and credential IDs across services.",
+                     "Follow request IDs from the gateway into the services; hash an exposed key to find its record.",
                      final_hint]
             return self.respond(200, {"hint": hints[max(0, min(2, tier - 1))] if phase == "incident" else "Start the exercise first."})
         return self.respond(404, {"error": "not_found"})
@@ -944,6 +989,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     Handler.controller = Controller(
         app_url=os.environ.get("APP_URL", "http://app-01:30080"),
+        auth_url=os.environ.get("AUTH_URL", "http://app-01:30081"),
         edge_url=os.environ.get("EDGE_URL", "http://edge-01"),
         diagnostics_url=os.environ.get("DIAGNOSTICS_URL", "http://edge-01:8090"),
         admin_token=os.environ["LAB_ADMIN_TOKEN"],
