@@ -24,7 +24,7 @@ import re
 import subprocess
 import time
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
 ROOM = "http://ops-01:8080"
@@ -55,6 +55,15 @@ def page(path, form=None):
         request.add_header("Content-Type", "application/x-www-form-urlencoded")
     with urlopen(request, timeout=15) as response:
         return response.read().decode(errors="replace")
+
+
+def run_log(number):
+    """A run's log as its page offers it. Forgejo keeps logs per attempt; the job page
+    redirects to the latest one."""
+    with urlopen(ROOM + f"/ci{REPO}/actions/runs/{number}/jobs/0", timeout=15) as response:
+        attempt = urlparse(response.url).path
+    assert re.search(r"/attempt/\d+$", attempt), "the job page did not redirect to an attempt"
+    return page(attempt + "/logs")
 
 
 def ci_runs(env=None):
@@ -140,7 +149,7 @@ def static_checks(report):
     runs = ci_runs()
     assert {r["workflow_id"] for r in runs} >= {"reconcile-prod.yml", "reconcile-test.yml"}, "no pipeline runs"
     for row in runs[:6]:
-        log = page(f"/ci{REPO}/actions/runs/{row['index_in_repo']}/jobs/0/logs")
+        log = run_log(row["index_in_repo"])
         assert not FULL_KEY.search(log), "a pipeline log shows a full key"
     assert room("/ci/api/v1/user")["login"] == "oncall", "the CI does not sign the browser in as on-call"
     assert room("/api/status")["ci_url"] == "/ci" + REPO
@@ -177,7 +186,8 @@ def investigate():
     run_logs = sorted(query("stream:ci-access event:run_log_downloaded"), key=lambda r: r["_time"])
     assert artifacts or run_logs, "no leak access indexed"
     if run_logs:
-        leak = {"kind": "ci_run", "run": run_logs[0]["run"], "path": run_logs[0]["path"]}
+        # VictoriaLogs returns every field as a string; the CI's API numbers runs as integers.
+        leak = {"kind": "ci_run", "run": int(run_logs[0]["run"]), "path": run_logs[0]["path"]}
         encoded = FINGERPRINT.findall(page(run_logs[0]["path"]))
         keys_found = {base64.b64decode(value).decode() for value in encoded}
     else:
