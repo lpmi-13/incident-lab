@@ -492,6 +492,7 @@ Read-only preparation: `gh auth status` confirms the active GitHub account is `l
   - For about 0.1 s after each reload, the page shows its static placeholders "Preparing" and "Scenario 1" before the first status response.
   - The service line keeps saying "Waiting for services…" for up to 30 seconds after the new incident is ready, because preflight polls every 30 seconds and the first poll lands during the restart.
   - After ending, the badge still says "Evidence ready" and the log link stays visible.
+  - **Status after the phase 5 rebuild (checked in the code on 2026-12-15):** the first and third are gone. The scenario number appears only once the status arrives, a new scenario no longer reloads the page, and there is no "Evidence ready" badge (the log link stays during the debrief on purpose: the debrief lists evidence IDs to look up). The second remains in a new form: `ui/src/room/RoomApp.tsx` checks service health every 30 s and not when a new scenario starts, so for up to 30 s after a reset the panel can show the previous result or a red light from mid-restart (queue item 3).
 - The run cannot be stopped on the free tier (`402`); it expires on its own after 60 minutes.
 
 ### 2026-12-15 — v6 live check (partial): boot blocked by index readiness
@@ -764,6 +765,7 @@ Each phase needs its own passing check before it counts as done. Phases 1–5 do
 
 1. **The iximiuz Room tab (needs the owner).** In a signed-in browser on a fresh run, open the Room tab, follow the CI link (it should open `/ci/platform/billing-jobs` in a new tab, signed in as on-call), open a run's log, and edit a secret in the form. Forgejo's same-site check must accept the proxied origin, and redirects must stay under `/ci/`. If either fails, the fallback is a second Room tab for the CI instead of the in-Room link. While there, try the console's hash search in the UI (the live checks used the console API; vitest covers the UI).
 2. **Optional:** a blind usability study and 35–45-minute open-browser-terminal observation. These are separate from the automated acceptance check.
+3. **Optional, cosmetic: Room health after a new scenario.** Service health is checked every 30 s and not when a new scenario starts, so it can lag a reset by up to 30 s. Re-check it when a new scenario is started and when the incident becomes ready. UI only (ops image); needs a publish to reach the playground.
 
 ## Handoff rules
 
