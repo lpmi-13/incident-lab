@@ -91,17 +91,26 @@ make -C "${repo_root}" images TAG="${next_tag}" REGISTRY="${registry}"
 
 roles=(edge app-server app-agent data ops)
 refs=()
+# docker's output is shown as it goes, so a failed push shows which layer it reached, and is
+# kept in a file to read the digest from.
+push_log="$(mktemp)"
+temp_manifest=""
+trap 'rm -f "${push_log}" ${temp_manifest:+"${temp_manifest}"}' EXIT
 for role in "${roles[@]}"; do
   image="${registry}/incident-lab-${role}-rootfs:${next_tag}"
   echo "Pushing ${image}..."
-  push_output="$(docker push "${image}")"
-  printf '%s\n' "${push_output}"
+  if ! docker push "${image}" 2>&1 | tee "${push_log}"; then
+    echo "error: pushing ${image} failed; docker's output is above." >&2
+    echo "Nothing was pinned: the manifest still uses ${current_tag} and the playground was not updated." >&2
+    echo "Rerun 'bash playground/publish.sh' to retry ${next_tag}; layers already on the registry are not uploaded again." >&2
+    exit 1
+  fi
   digest=""
   while IFS= read -r line; do
     if [[ "${line}" =~ digest:[[:space:]](sha256:[0-9a-f]{64}) ]]; then
       digest="${BASH_REMATCH[1]}"
     fi
-  done <<< "${push_output}"
+  done < "${push_log}"
   if [[ -z "${digest}" ]]; then
     echo "error: docker push did not report a digest for ${image}." >&2
     exit 1
@@ -110,7 +119,6 @@ for role in "${roles[@]}"; do
 done
 
 temp_manifest="$(mktemp "${manifest}.XXXXXX")"
-trap 'rm -f "${temp_manifest}"' EXIT
 python3 - "${manifest}" "${temp_manifest}" "${refs[@]}" <<'PY'
 import json
 import sys
