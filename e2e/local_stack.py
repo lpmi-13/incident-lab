@@ -188,9 +188,11 @@ def main():
         assert state["evidence"]["action"] and state["evidence"]["leak"]
         # The diagnostics endpoint exists on the production listener only.
         assert edge_status("/diagnostics/" + state["artifact_id"], env="test") == 404
-        assert get("http://127.0.0.1:58081/api/submit", method="POST",
-                   payload={"credential_ids": state["target_ids"],
-                            "event_ids": state["evidence"]})[1]["accepted"]
+        try:  # The evidence form is gone: the outcome comes from what the learner changes.
+            get("http://127.0.0.1:58081/api/submit", method="POST", payload={})
+            raise AssertionError("the evidence form still answers")
+        except HTTPError as error:
+            assert error.code == 404
         # The key console finds the leaked key's record by its hash and acts as the learner.
         with urlopen("http://127.0.0.1:58081/console/", timeout=5) as response:
             assert response.status == 200 and b'id="root"' in response.read()
@@ -215,11 +217,19 @@ def main():
         deadline = time.time() + 15
         while time.time() < deadline:
             status = get("http://127.0.0.1:58081/api/status")[1]
-            if status["phase"] == "complete":
+            if status["phase"] in ("complete", "failed"):
                 break
             time.sleep(0.5)
         else:
-            raise RuntimeError("containment did not pass")
+            raise RuntimeError("remediation did not pass")
+        assert status["outcome"]["result"] == "resolved", status["outcome"]
+        debrief = status["debrief"]
+        assert [k["credential_id"] for k in debrief["compromised_keys"]] == state["target_ids"]
+        assert sorted(a["action"] for a in debrief["actions"]) == ["revoked", "rolled"]
+        assert all(a["on_compromised_key"] for a in debrief["actions"]) and debrief["disruption"] == []
+        # The evaluator never sends a key; this call, like a learner's check, logs the rejection.
+        assert edge_status("/v1/whoami", target["secret"], target_env) == 401
+        time.sleep(1)
         check_gateway_log(state)
 
         # Infinite play: a new scenario replaces the identity world and artifacts in place.
@@ -247,9 +257,27 @@ def main():
         assert edge_status("/diagnostics/" + state["artifact_id"]) == 404
         assert edge_status("/diagnostics/" + fresh["artifact_id"]) == 200
         assert get("http://127.0.0.1:58081/api/preflight")[1]["ready"]
+        # Changing a key that was not exposed, here the target's twin in the other environment,
+        # fails the run with a debrief that names it.
+        fresh_target = next(c for c in fresh["credentials"] if c["credential_id"] == fresh["target_ids"][0])
+        twin = next(c for c in fresh["credentials"] if c["principal_id"] == fresh_target["principal_id"]
+                    and c["name"] == fresh_target["name"] and c["env"] != fresh_target["env"])
+        assert get("http://127.0.0.1:58081/api/console/keys/" + twin["credential_id"] + "/revoke",
+                   method="POST", payload={})[1]["status"] == "revoked"
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            status = get("http://127.0.0.1:58081/api/status")[1]
+            if status["phase"] == "failed":
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("revoking a key that was not exposed did not fail the run")
+        assert status["outcome"]["reason"] == "wrong_key"
+        assert status["outcome"]["detail"]["credential_id"] == twin["credential_id"]
+        assert status["debrief"]["actions"][0]["on_compromised_key"] is False
         print("Local stack passed: Room, both gateway listeners and their redacted log, artifact, "
-              "real attack in " + target_env + ", key console roll and revoke, evaluator, and a new " +
-              fresh["env"] + " " + fresh["template"] + " scenario in place")
+              "real attack in " + target_env + ", key console roll and revoke, resolved debrief, and a new " +
+              fresh["env"] + " " + fresh["template"] + " scenario in place that fails on a wrong key")
         success = True
     finally:
         if not success:

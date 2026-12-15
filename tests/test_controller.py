@@ -64,31 +64,30 @@ def test_service_binding_health_follows_rotation_lineage():
     assert not controller.bindings_healthy(roster, services)
 
 
-def test_replacement_service_must_have_a_valid_live_binding(monkeypatch):
+def test_replacement_service_must_be_in_its_binding(monkeypatch):
     controller = object.__new__(Controller)
-    controller.edge_url = "http://edge.invalid"
-    controller.edge_urls = {"prod": "http://edge.invalid", "test": "http://edge-test.invalid"}
-    new_key, owner = "nw_live_" + "N" * 32, "svc_export_abcdef"
+    new_key = "nw_live_" + "N" * 32
     values = {"api_key": new_key, "tenant_id": "t1"}
 
     controller.kubeconfig = None
-    assert not controller.service_binding_uses("export", key_hash(new_key), owner)
+    assert not controller.service_binding_uses("export", key_hash(new_key))
     controller.kubeconfig = "/tmp/test-kubeconfig"
+    commands = []
 
-    def fake_run(*_args, **_kwargs):
+    def fake_run(command, **_kwargs):
+        commands.append(command)
         encoded = {key: base64.b64encode(value.encode()).decode() for key, value in values.items()}
         return type("Result", (), {"stdout": json.dumps({"data": encoded}).encode()})()
 
     monkeypatch.setattr(controller_module.subprocess, "run", fake_run)
-    monkeypatch.setattr(controller_module, "call", lambda _base, path, **kwargs:
-                        (200, {"principal_id": owner}, {})
-                        if path == "/v1/whoami" and kwargs.get("secret") == new_key else (401, {}, {}))
-    assert controller.service_binding_uses("export", key_hash(new_key), owner)
-    # The Secret must hold the replacement itself: the binding is matched by the key's hash.
-    assert not controller.service_binding_uses("export", key_hash("nw_live_" + "O" * 32), owner)
-    assert not controller.service_binding_uses("export", key_hash(new_key), "svc_other")
+    # The check reads the Secret and compares hashes; it never uses the key, which would count
+    # as the replacement's use.
+    monkeypatch.setattr(controller_module, "call", lambda *_a, **_k: pytest.fail("key sent"))
+    assert controller.service_binding_uses("export", key_hash(new_key), "test")
+    assert commands[-1][:6] == ["kubectl", "-n", "test", "get", "secret", "export-key"]
+    assert not controller.service_binding_uses("export", key_hash("nw_live_" + "O" * 32))
     values["api_key"] = "nw_live_" + "W" * 32
-    assert not controller.service_binding_uses("export", key_hash(new_key), owner)
+    assert not controller.service_binding_uses("export", key_hash(new_key))
 
 
 def test_ready_room_starts_incident_without_a_baseline_wait(monkeypatch):
@@ -383,7 +382,7 @@ def test_a_rolled_human_key_moves_its_owner_to_the_replacement(tmp_path, monkeyp
     ("support_export", False), ("worker_bundle", False),
     ("worker_bundle", True), ("release_trace", False), ("release_trace", True),
 ])
-def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, template, two_key, env):
+def test_incident_resolves_through_the_console(tmp_path, monkeypatch, template, two_key, env):
     dsn = database_url()
     token = "test-admin-token"
     urls, servers = start_stack(dsn, tmp_path, token)
@@ -392,6 +391,8 @@ def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, template, two_
     other_edge = urls["edge_test" if env == "prod" else "edge"]
     try:
         controller = stack_controller(urls, tmp_path, token, template=template, two_key=two_key, env=env)
+        controller.stop.set()  # Drive every evaluation from the test, not the background loop.
+        controller.thread.join(timeout=2)
         # The HTTP integration fixture has no Kubernetes Secret; the dedicated binding test covers it.
         monkeypatch.setattr(controller, "service_binding_uses", lambda *_: True)
         # 21 usable keys in each environment: the same owners and key names in both.
@@ -430,9 +431,6 @@ def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, template, two_
         assert controller.state["evidence"]["leak"]
         assert controller.state["evidence"]["privilege"]
         assert controller.evaluate()["passed"] is False
-        submission = {"credential_ids": controller.state["target_ids"], "event_ids": controller.state["evidence"]}
-        assert controller.evidence_feedback(submission)["accepted"]
-        controller.state["evidence_accepted"] = True
         for i, cid in enumerate(controller.state["target_ids"]):
             kind = next(p["kind"] for p in controller.state["principals"]
                         if p["principal_id"] == controller.key(cid)["principal_id"])
@@ -461,23 +459,26 @@ def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, template, two_
         privileged_path = "/v1/credits" if template == "release_trace" else "/v1/exports"
         assert call(edge_url, privileged_path, method="POST", secret=target["secret"],
                     data={"tenant_id": controller.state["tenants"][0]["tenant_id"]})[0] == 401
-        controller.state["evidence_accepted"] = False
-        assert controller.evaluate()["passed"] is True
-        assert controller.state["phase"] == "incident"  # Investigation evidence is a separate completion gate.
-        controller.state["evidence_accepted"] = True
-        controller.evaluate()
-        final_check = controller.evaluate()
-        assert final_check["passed"] is True, final_check
-        assert controller.public_status()["debrief"]["seed"] == controller.state["seed"]
-        assert controller.public_status()["debrief"]["env"] == env
+        # The first passing check opens the stable window; the next one, after it, resolves the run.
+        assert controller.evaluate()["passed"] is True and controller.state["phase"] == "incident"
+        assert controller.evaluate()["passed"] is True and controller.state["phase"] == "complete"
+        debrief = controller.public_status()["debrief"]
+        assert debrief["outcome"] == {"result": "resolved", "reason": None, "detail": None}
+        assert debrief["seed"] == controller.state["seed"] and debrief["env"] == env
+        assert [k["credential_id"] for k in debrief["compromised_keys"]] == controller.state["target_ids"]
+        assert all(k["env"] == env and k["owner"] for k in debrief["compromised_keys"])
+        assert sorted(a["action"] for a in debrief["actions"]) == \
+            sorted(["rolled", "revoked"] * len(controller.state["target_ids"]))
+        assert all(a["on_compromised_key"] for a in debrief["actions"]) and debrief["disruption"] == []
+        # The scenario is over: the console no longer changes keys.
+        assert call(room_url, f"/api/console/keys/{target_id}/roll", method="POST", data={})[1] == \
+            {"error": "no_active_incident"}
         assert os.stat(tmp_path / "private.json").st_mode & 0o777 == 0o600
         with urlopen(room_url + "/") as response:
             html = response.read().decode()
         assert "Incident Lab" in html
         assert target_id not in html
         assert call(room_url, "/api/preflight")[1]["ready"]
-        controller.stop.set()
-        controller.thread.join(timeout=2)
     finally:
         for server in servers:
             server.shutdown()

@@ -141,11 +141,13 @@ class Store:
                 {"id": credential_id, "hash": hashed, "env": env})
             return cur.fetchall()
 
-    def events(self, credential_id):
+    def events(self, credential_id=None, actor_kind=None):
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute("""SELECT event_id,occurred_at,request_id,credential_id,principal_id,event,
                 actor_kind,actor_name,details FROM key_events
-                WHERE credential_id=%s ORDER BY occurred_at,event_id""", (credential_id,))
+                WHERE (%(id)s::text IS NULL OR credential_id=%(id)s)
+                  AND (%(actor)s::text IS NULL OR actor_kind=%(actor)s)
+                ORDER BY occurred_at,event_id""", {"id": credential_id, "actor": actor_kind})
             return cur.fetchall()
 
     def grant(self, credential_id, scope, request_id, actor):
@@ -284,6 +286,12 @@ class Handler(JSONHandler):
             if env is not None and env not in ENV_PREFIX:
                 raise ValueError("env must be prod or test")
             return self.respond(200, {"keys": self.store.roster(hashed=hashed, env=env)}, request_id)
+        if path == "/v1/events" and method == "GET":
+            # Every key's history by one kind of actor: how the evaluator sees the learner's actions.
+            actor_kind = parse_qs(url.query).get("actor_kind", [None])[0]
+            if actor_kind is not None and actor_kind not in ACTOR_KINDS:
+                raise ValueError("actor_kind must be system, engineer or learner")
+            return self.respond(200, {"events": self.store.events(actor_kind=actor_kind)}, request_id)
         match = re.fullmatch(r"/v1/keys/([a-zA-Z0-9_-]+)(?:/(events|roll|revoke))?", path)
         if match:
             credential_id, action = match.groups()

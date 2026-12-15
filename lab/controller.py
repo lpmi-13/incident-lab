@@ -201,6 +201,11 @@ TEST_ENV_SHARE = 1 / 3
 # until the learner revokes it.
 GRACE_CHOICES = (0, 300, 900, 3600, None)
 CREDENTIAL_ID = r"cred_[a-f0-9]{16}"
+# Seconds a client may be offline because of the learner's key changes: none in production, and
+# under a minute in test, where the disruption is still reported in the debrief.
+OUTAGE_ALLOWANCE = {"prod": 0, "test": 60}
+RULES = ["Change only keys that were exposed. Rolling or revoking any other key, in either environment, ends the exercise as failed.",
+         "Keep clients working. A production client rejected before it uses its new key fails the exercise; in test, a disruption under a minute is allowed."]
 
 
 def iso(value):
@@ -676,7 +681,8 @@ class Controller:
         tenant_id = next(p["tenant_id"] for p in self.state["principals"] if p["principal_id"] == key["principal_id"])
         edge = self.edge_for(key["secret"])
         try:
-            call(edge, "/v1/catalog", secret=key["secret"], request_id=uuid.uuid4().hex)
+            status = call(edge, "/v1/catalog", secret=key["secret"], request_id=uuid.uuid4().hex)[0]
+            self.observe_person(key, status)
             if index % 4 == 0 and "orders:write" in key["scopes"]:
                 call(edge, "/v1/orders", method="POST", secret=key["secret"],
                      data={"tenant_id": tenant_id, "amount_cents": 1200}, request_id=uuid.uuid4().hex)
@@ -768,24 +774,6 @@ class Controller:
             self.state["evidence"].setdefault("action", result["event_id"])
         self.save()
 
-    def evidence_feedback(self, submission):
-        expected = self.state["evidence"]
-        submitted_ids = set(submission.get("credential_ids", []))
-        event_ids = submission.get("event_ids", {})
-        missing = []
-        if submitted_ids != set(self.state["target_ids"]):
-            missing.append("affected credential list")
-        for name in ("action", "leak", "privilege", "trace"):
-            if name == "trace" and not expected.get(name):
-                continue
-            required = expected.get(name)
-            required_set = set(required if isinstance(required, list) else [required]) if required else set()
-            supplied = event_ids.get(name, [])
-            supplied_set = set(supplied if isinstance(supplied, list) else [supplied])
-            if not required_set or not required_set.issubset(supplied_set):
-                missing.append(name + " evidence")
-        return {"accepted": not missing, "missing_categories": missing}
-
     # Key console: the learner's only way to change keys. Every change goes to the key service
     # as the learner, so its audit records who did what.
 
@@ -827,6 +815,7 @@ class Controller:
             return 404, {"error": "key_not_found"}
         if status != 200:
             raise RuntimeError("roll unavailable")
+        self.note_learner_action()
         self.record_learner_roll(credential_id, replacement, grace_seconds)
         # The new key is shown once, to the learner who rolled it.
         return 200, {"credential_id": replacement["credential_id"], "key": replacement["key"],
@@ -847,7 +836,8 @@ class Controller:
                                               "name": old["name"], "env": old.get("env", "prod"),
                                               "secret": replacement["key"],
                                               "scopes": list(old["scopes"]),
-                                              "replaces_id": old_id})
+                                              "replaces_id": old_id,
+                                              "client": old.get("client", old_id)})
             old["superseded_by"] = replacement["credential_id"]
         self.save()
 
@@ -865,6 +855,8 @@ class Controller:
                                  method="POST", token=self.admin_token, actor=LEARNER)
         if status != 200:
             raise RuntimeError("revocation unavailable")
+        self.note_learner_action()
+        self.save()
         return 200, {"credential_id": credential_id, "status": "revoked"}
 
     def bindings_healthy(self, actual, services):
@@ -882,8 +874,12 @@ class Controller:
                 return False
         return True
 
-    def service_binding_uses(self, service, expected_hash, principal_id, namespace="prod"):
-        """True if the service's Secret holds the key with this hash and the gateway accepts it."""
+    def service_binding_uses(self, service, expected_hash, namespace="prod"):
+        """True if the service's Secret holds the key with this hash.
+
+        The check never sends the key anywhere: a verification call would count as the key's
+        use and make an idle replacement look like its client had picked it up.
+        """
         if not self.kubeconfig:
             return False
         env = {**os.environ, "KUBECONFIG": self.kubeconfig}
@@ -892,80 +888,165 @@ class Controller:
                 ["kubectl", "-n", namespace, "get", "secret", service + "-key", "-o", "json"],
                 env=env, capture_output=True, check=True, timeout=10).stdout
             bound_key = base64.b64decode(json.loads(output)["data"]["api_key"], validate=True).decode()
-            if key_hash(bound_key) != expected_hash:
-                return False
-            status, identity, _ = call(self.edge_for(bound_key), "/v1/whoami", secret=bound_key)
-            return status == 200 and identity.get("principal_id") == principal_id
+            return key_hash(bound_key) == expected_hash
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired,
                 KeyError, ValueError, UnicodeDecodeError):
             return False
 
     @staticmethod
     def expired(row):
-        return bool(row["expires_at"]) and datetime.fromisoformat(row["expires_at"]) <= utcnow()
+        return bool(row["expires_at"]) and datetime.fromisoformat(str(row["expires_at"])) <= utcnow()
 
     @staticmethod
-    def used_after(stamp, revoked_at, *, recent=False):
-        if not stamp or not revoked_at:
+    def rejected_since(row):
+        """When the gateway began rejecting a key (revoked, or past its expiry), or None."""
+        moments = []
+        if row["state"] == "revoked" and row.get("revoked_at"):
+            moments.append(datetime.fromisoformat(str(row["revoked_at"])))
+        if row.get("expires_at") and datetime.fromisoformat(str(row["expires_at"])) <= utcnow():
+            moments.append(datetime.fromisoformat(str(row["expires_at"])))
+        return min(moments) if moments else None
+
+    @staticmethod
+    def used_since(stamp, since, *, recent=False):
+        if not stamp or since is None:
             return False
-        used = datetime.fromisoformat(stamp)
-        revoked = datetime.fromisoformat(revoked_at)
-        age = (utcnow() - used).total_seconds()
-        return used > revoked and (not recent or 0 <= age < 20)
+        used = datetime.fromisoformat(str(stamp))
+        return used > since and (not recent or 0 <= (utcnow() - used).total_seconds() < 20)
+
+    @staticmethod
+    def lineage(actual, root_ids):
+        """The keys and every replacement issued from them, however many rolls deep."""
+        found = set(root_ids)
+        while True:
+            children = {cid for cid, row in actual.items() if row["replaces_id"] in found}
+            if children <= found:
+                return found
+            found |= children
+
+    def learner_actions(self):
+        """The learner's audited key changes. Only these can fail a run, never a system hiccup."""
+        status, result, _ = call(self.auth_url, "/v1/events?actor_kind=learner", token=self.admin_token)
+        if status != 200:
+            raise RuntimeError("key audit unavailable")
+        return [event for event in result["events"] if event["event"] in ("key_rolled", "key_revoked")]
+
+    def note_learner_action(self, at=None):
+        if not self.state.get("learner_acted_at"):
+            self.state["learner_acted_at"] = (at or utcnow()).isoformat()
+
+    # Outage watch: a client is a service Deployment or one person's key. Each one's own requests
+    # after the learner's first key change are folded into spans of rejection.
+
+    def observe_person(self, key, status):
+        if not self.state.get("learner_acted_at") or status not in (200, 401):
+            return
+        owner = next(p["display_name"] for p in self.state["principals"]
+                     if p["principal_id"] == key["principal_id"])
+        client = key.get("client", key["credential_id"])
+        fold_observations(self.state.setdefault("clients", {}), [
+            (client, key.get("env", "prod"), owner + ", " + key["name"], utcnow(), status == 200)])
+
+    def observe_services(self):
+        """Read the service clients' own success and failure lines from the log index."""
+        acted = self.state.get("learner_acted_at")
+        if not self.log_url or not acted:
+            return
+        acted = datetime.fromisoformat(acted)
+        cursor = datetime.fromisoformat(self.state.get("client_cursor") or acted.isoformat())
+        query = urlencode({"query": "stream:client | fields _time, env, service, outcome, status "
+                                    "| sort by (_time)",
+                           # Overlap the last read: lines reach the index a few seconds late.
+                           "start": iso(max(acted, cursor - timedelta(seconds=15))), "limit": 20000})
+        now = utcnow()
+        with urlopen(self.log_url + "/select/logsql/query?" + query, timeout=5) as response:
+            rows = [json.loads(line) for line in response if line.strip()]
+        observations = []
+        for row in rows:
+            env, service = row.get("env"), row.get("service")
+            if env not in ENVS or service not in SERVICES or not row.get("_time"):
+                continue
+            if row.get("outcome") == "success":
+                ok = True
+            elif str(row.get("status")) in ("401", "403"):
+                ok = False  # Rejected for its key. Network and server errors are not the key's doing.
+            else:
+                continue
+            at = datetime.fromisoformat(row["_time"])
+            if at >= acted:
+                observations.append((env + "/" + service, env, service + " service", at, ok))
+        fold_observations(self.state.setdefault("clients", {}), observations)
+        self.state["client_cursor"] = now.isoformat()
+
+    def outage(self):
+        """The first client offline for longer than its environment allows, or None."""
+        now = utcnow()
+        for record in self.state.get("clients", {}).values():
+            longest = longest_outage(record, now)
+            if longest is None:
+                continue
+            if longest >= OUTAGE_ALLOWANCE[record["env"]]:
+                return {"client": record["label"], "env": record["env"], "seconds": round(longest)}
+        return None
 
     def evaluate(self):
         with self.lock:
             return self._evaluate_locked()
 
     def _evaluate_locked(self):
-        if self.state["phase"] == "complete":
-            return {"passed": True, "facts": []}
+        if self.state["phase"] in ("complete", "failed"):
+            return {"passed": self.state["phase"] == "complete", "facts": []}
         if self.state["phase"] != "incident":
             return {"passed": False, "facts": ["incident has not begun"]}
         try:
             actual = self.roster()
+            allowed = self.lineage(actual, self.state["target_ids"])
+            actions = self.learner_actions()
+            if actions:
+                self.note_learner_action(min(datetime.fromisoformat(str(e["occurred_at"])) for e in actions))
+            wrong = next((e for e in actions if e["credential_id"] not in allowed), None)
+            if wrong:
+                row = actual.get(wrong["credential_id"], {})
+                return self.finish("failed", "wrong_key", {
+                    "credential_id": wrong["credential_id"], "owner": row.get("display_name"),
+                    "name": row.get("name"), "env": row.get("env"),
+                    "action": "rolled" if wrong["event"] == "key_rolled" else "revoked",
+                    "at": iso(wrong["occurred_at"])})
+            self.observe_services()
+            outage = self.outage()
+            if outage:
+                return self.finish("failed", "outage", outage)
             facts = []
-            service_targets = []
             for old_id in self.state["target_ids"]:
-                old = self.key(old_id)
-                s1, _, _ = call(self.edge_for(old["secret"]), "/v1/whoami", secret=old["secret"])
                 old_row = actual[old_id]
-                if s1 != 401 or old_row["state"] != "revoked":
-                    facts.append("an exposed old key is still accepted")
-                lineage = {old_id}
-                while True:
-                    children = {cid for cid, row in actual.items() if row["replaces_id"] in lineage}
-                    if children.issubset(lineage):
-                        break
-                    lineage.update(children)
+                # The gateway asks the key service, so its record is the gateway's verdict. Calling
+                # the gateway with the key would add the evaluator's own lines to the access log.
+                since = self.rejected_since(old_row)
+                if since is None:
+                    facts.append("an exposed key is still accepted")
                 replacements = [row for cid, row in actual.items()
-                                if cid in lineage - {old_id} and row["state"] == "active"
+                                if cid in self.lineage(actual, [old_id]) - {old_id}
+                                and row["state"] == "active" and not self.expired(row)
                                 and row["principal_id"] == old_row["principal_id"]
-                                and not self.expired(row)
                                 and set(old_row["scopes"]).issubset(set(row["scopes"]))]
                 if old_row["kind"] == "human":
-                    if not any(self.used_after(row["last_used_at"], old_row["revoked_at"])
-                               for row in replacements):
-                        facts.append("a replacement human key has not accessed the application")
+                    in_use = any(self.used_since(row["last_used_at"], since) for row in replacements)
                 else:
                     namespace, service = self.binding_of(old_id)
-                    service_targets.append((namespace, service, old_row, replacements))
-            for namespace, service, old_row, replacements in service_targets:
-                if not service or not any(
-                    self.service_binding_uses(service, row["key_hash"], old_row["principal_id"],
-                                              namespace)
-                    and self.used_after(row["last_used_at"], old_row["revoked_at"], recent=True)
-                    for row in replacements
-                ):
-                    facts.append("a replacement service key is not in use by its application")
+                    in_use = bool(service) and any(
+                        self.service_binding_uses(service, row["key_hash"], namespace)
+                        and self.used_since(row["last_used_at"], since, recent=True)
+                        for row in replacements)
+                if not in_use:
+                    facts.append("a replacement is not yet in use by its " +
+                                 ("owner" if old_row["kind"] == "human" else "service"))
             remediated = not facts
-            if not remediated or not self.state.get("evidence_accepted"):
+            if not remediated:
                 self.state["stable_since"] = None
             elif self.state["stable_since"] is None:
                 self.state["stable_since"] = utcnow().isoformat()
             elif time.time() - datetime.fromisoformat(self.state["stable_since"]).timestamp() >= self.stable_seconds:
-                self.state["phase"] = "complete"
-                self.state["completed_at"] = utcnow().isoformat()
+                return self.finish("resolved")
             result = {"passed": remediated, "facts": list(dict.fromkeys(facts))}
             self.state["last_verification"] = result
             self.save()
@@ -975,6 +1056,49 @@ class Controller:
             self.state["last_verification"] = {"passed": False, "facts": ["verification unavailable"]}
             self.save()
             return self.state["last_verification"]
+
+    def finish(self, result, reason=None, detail=None):
+        self.state["phase"] = "complete" if result == "resolved" else "failed"
+        self.state["completed_at"] = utcnow().isoformat()
+        self.state["outcome"] = {"result": result, "reason": reason, "detail": detail}
+        self.summarize()
+        self.save()
+        return {"passed": result == "resolved", "facts": [] if result == "resolved" else [reason]}
+
+    def end(self):
+        """The learner gives up: reveal the debrief without a verdict."""
+        self.state["phase"] = "ended"
+        self.state["completed_at"] = utcnow().isoformat()
+        self.state["outcome"] = {"result": "ended", "reason": None, "detail": None}
+        self.summarize()
+        self.save()
+
+    def summarize(self):
+        """What the debrief needs from the key service, kept before a new scenario replaces it."""
+        try:
+            actual, actions = self.roster(), self.learner_actions()
+        except (RuntimeError, URLError, OSError, KeyError, ValueError):
+            actual, actions = {}, []
+
+        def describe(cid):
+            row = actual.get(cid, {})
+            return {"credential_id": cid, "owner": row.get("display_name"), "name": row.get("name"),
+                    "env": row.get("env"), "kind": row.get("kind")}
+
+        allowed = self.lineage(actual, self.state["target_ids"])
+        now = utcnow()
+        self.state["summary"] = {
+            "compromised_keys": [describe(cid) for cid in self.state["target_ids"]],
+            "actions": [{**describe(event["credential_id"]), "at": iso(event["occurred_at"]),
+                         "action": "rolled" if event["event"] == "key_rolled" else "revoked",
+                         "grace_seconds": event["details"].get("grace_seconds"),
+                         "on_compromised_key": event["credential_id"] in allowed}
+                        for event in actions],
+            "disruption": [{"client": record["label"], "env": record["env"],
+                            "seconds": round(disrupted_seconds(record, now))}
+                           for record in self.state.get("clients", {}).values()
+                           if disrupted_seconds(record, now) > 0],
+        }
 
     def public_status(self):
         phase = self.state["phase"]
@@ -991,20 +1115,61 @@ class Controller:
                   "alert": "Elevated privileged activity needs investigation" if phase == "incident" else None,
                   "started_at": self.state["started_at"], "incident_at": self.state["incident_at"],
                   "logs_ready": bool(self.state.get("logs_ready")),
-                  "evidence_accepted": bool(self.state.get("evidence_accepted")),
                   "lead": {"message": lead[0], "instruction": lead[1],
                            "query": f"stream:platform-audit event:{event} outcome:success"},
+                  "rules": RULES,
                   "session_notice": "Free-tier sessions may end after 20 minutes without an open platform terminal."}
         if phase == "incident":
             result["verification"] = self.state.get("last_verification", {"passed": False, "facts": ["verification pending"]})
-        if phase in ("complete", "ended"):
-            result["debrief"] = {"template": self.state["template"], "seed": self.state["seed"],
+        if phase in ("complete", "failed", "ended"):
+            summary = self.state.get("summary", {})
+            result["outcome"] = self.state.get("outcome")
+            result["debrief"] = {"outcome": self.state.get("outcome"),
+                                 "template": self.state["template"], "seed": self.state["seed"],
                                  "env": self.state.get("env", "prod"),
-                                 "affected_credential_ids": self.state["target_ids"],
-                                 "evidence": self.state["evidence"],
+                                 "compromised_keys": summary.get("compromised_keys", []),
+                                 "actions": summary.get("actions", []),
+                                 "disruption": summary.get("disruption", []),
+                                 "incident_at": self.state["incident_at"],
+                                 "finished_at": self.state.get("completed_at"),
+                                 "attack_requests": self.state.get("attack_count", 0),
                                  "artifact_id": self.state.get("artifact_id"),
+                                 "evidence": self.state["evidence"],
                                  "simulated_source": "All attacker traffic and addresses were simulated inside this playground."}
         return result
+
+
+def fold_observations(clients, observations):
+    """Fold a client's requests, in time order, into spans during which its key was rejected."""
+    for client, env, label, at, ok in observations:
+        at = at if isinstance(at, datetime) else datetime.fromisoformat(at)
+        record = clients.setdefault(client, {"env": env, "label": label, "down_since": None,
+                                             "spans": [], "last_seen": None})
+        if record["last_seen"] and at <= datetime.fromisoformat(record["last_seen"]):
+            continue  # Already folded: log reads overlap.
+        record["last_seen"] = at.isoformat()
+        if not ok and record["down_since"] is None:
+            record["down_since"] = at.isoformat()
+        elif ok and record["down_since"] is not None:
+            record["spans"].append([record["down_since"], at.isoformat()])
+            record["down_since"] = None
+
+
+def outage_lengths(record, now):
+    lengths = [(datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds()
+               for start, end in record["spans"]]
+    if record["down_since"]:
+        lengths.append((now - datetime.fromisoformat(record["down_since"])).total_seconds())
+    return lengths
+
+
+def longest_outage(record, now):
+    lengths = outage_lengths(record, now)
+    return max(lengths) if lengths else None
+
+
+def disrupted_seconds(record, now):
+    return sum(outage_lengths(record, now))
 
 
 UI_TYPES = {".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
@@ -1070,11 +1235,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/hint":
             phase = self.controller.state["phase"]
             tier = int(self.headers.get("X-Hint-Tier", "1"))
-            final_hint = {"support_export": "Inspect key history and diagnostic capture access near the earliest odd export.",
-                          "worker_bundle": "Inspect worker logs and support bundle access near the bulk job.",
-                          "release_trace": "Inspect deployment Job traces and artifact access near the first unusual credit."}[self.controller.state["template"]]
-            hints = ["Compare privileged actions against normal activity.",
-                     "Follow request IDs from the gateway into the services; hash an exposed key to find its record.",
+            final_hint = {"support_export": "The diagnostics capture behind the odd export holds a full key. Its hash finds one record; check that record's environment against the gateway line.",
+                          "worker_bundle": "The support bundle names keys by the service that uses them. A service reads its key from its Secret: patch it and restart before you revoke the old key.",
+                          "release_trace": "The deployment Job's trace holds full keys. One may belong to a person and one to a service, and each needs its own replacement in use."}[self.controller.state["template"]]
+            hints = ["Compare privileged actions against normal activity, and note which environment each came through.",
+                     "Follow the unusual request's ID to its gateway line: the key hint and env say what to look for. Hash the full key you find and search for it in the key console.",
                      final_hint]
             return self.respond(200, {"hint": hints[max(0, min(2, tier - 1))] if phase == "incident" else "Start the exercise first."})
         return self.respond(404, {"error": "not_found"})
@@ -1123,18 +1288,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(202, self.controller.new_scenario())
             if self.path == "/api/start":
                 return self.respond(200, self.controller.start())
-            if self.path == "/api/submit":
-                with self.controller.lock:
-                    feedback = self.controller.evidence_feedback(self.body())
-                    self.controller.state["evidence_accepted"] = feedback["accepted"]
-                    self.controller.save()
-                    return self.respond(200, feedback)
             if self.path == "/api/end":
                 with self.controller.lock:
                     if self.controller.state["phase"] == "provisioning":
                         return self.respond(409, {"error": "scenario_preparing"})
-                    self.controller.state["phase"] = "ended"
-                    self.controller.save()
+                    if self.controller.state["phase"] in ("complete", "failed", "ended"):
+                        return self.respond(409, {"error": "scenario_over"})
+                    self.controller.end()
                     return self.respond(200, self.controller.public_status())
         except (ValueError, json.JSONDecodeError):
             return self.respond(400, {"error": "invalid_request"})

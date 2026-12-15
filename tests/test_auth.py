@@ -187,5 +187,11 @@ def test_http_contract_for_the_gateway_and_the_console():
         assert call(url, "/v1/keys/cred_a/revoke", method="POST", token=token, actor=LEARNER)[0] == 200
         events = call(url, "/v1/keys/cred_a/events", token=token)[1]["events"]
         assert [e["actor_kind"] for e in events] == ["system", "learner", "learner"]
+        # Every learner action across keys: the roll, the replacement it created, the revocation.
+        learner = call(url, "/v1/events?actor_kind=learner", token=token)[1]["events"]
+        assert sorted((e["credential_id"], e["event"]) for e in learner) == sorted([
+            ("cred_a", "key_rolled"), (rolled["credential_id"], "key_created"), ("cred_a", "key_revoked")])
+        assert call(url, "/v1/events?actor_kind=attacker", token=token)[0] == 400
+        assert call(url, "/v1/events?actor_kind=learner")[0] == 403
     finally:
         server.shutdown()

@@ -11,14 +11,13 @@ const request = async (path, method = 'GET', body) => {
   return response.json();
 };
 
-const ids = value => value.split(',').map(x => x.trim()).filter(Boolean);
 let hintTier = 0;
 let phase = null;
 
 async function refresh() {
   try {
     const s = await request('/api/status');
-    const ready = s.logs_ready && ['incident', 'complete', 'ended'].includes(s.phase);
+    const ready = s.logs_ready && ['incident', 'complete', 'failed', 'ended'].includes(s.phase);
     const provisioning = s.phase === 'provisioning';
     phase = s.phase;
     el('phase').textContent = provisioning ? 'Preparing a new scenario'
@@ -37,14 +36,15 @@ async function refresh() {
     el('logs').hidden = !ready;
     el('waiting').hidden = ready;
     el('notice').textContent = s.session_notice;
-    el('evidence').querySelector('button').disabled = s.phase !== 'incident';
-    el('end').disabled = ['ready', 'ended', 'complete', 'provisioning'].includes(s.phase);
+    el('rules').replaceChildren(...s.rules.map(rule => Object.assign(document.createElement('li'), {textContent: rule})));
+    el('end').disabled = ['ready', 'ended', 'complete', 'failed', 'provisioning'].includes(s.phase);
+    const reasons = {wrong_key: 'A key that was not exposed was changed.', outage: 'A client was taken offline.'};
     el('verification').textContent = s.phase === 'complete'
-      ? 'Remediation verified. Exercise complete.'
+      ? 'Resolved. Exercise complete.'
+      : s.phase === 'failed'
+      ? 'Failed: ' + (reasons[s.outcome?.reason] || 'see the debrief.')
       : s.verification?.passed
-      ? s.evidence_accepted
-        ? 'Remediation verified. Waiting for the stable completion window.'
-        : 'Remediation verified. Submit evidence to finish the exercise.'
+      ? 'Remediation verified. Waiting for the stable completion window.'
       : s.verification?.facts?.join(' · ') || 'Verification begins after the incident.';
     el('debrief').hidden = !s.debrief;
     if (s.debrief) el('debrief-body').textContent = JSON.stringify(s.debrief, null, 2);
@@ -91,24 +91,6 @@ el('hint').onclick = async () => {
   hintTier = Math.min(3, hintTier + 1);
   const response = await fetch('/api/hint', {headers: {'X-Hint-Tier': String(hintTier)}});
   el('hint-text').textContent = (await response.json()).hint;
-};
-
-el('evidence').onsubmit = async event => {
-  event.preventDefault();
-  const credentialIds = ids(el('credential-ids').value);
-  const result = await request('/api/submit', 'POST', {
-    credential_ids: credentialIds,
-    event_ids: {
-      action: ids(el('action-id').value),
-      leak: ids(el('leak-id').value),
-      privilege: ids(el('privilege-id').value),
-      trace: ids(el('trace-id').value)
-    }
-  });
-  el('feedback').textContent = result.accepted
-    ? 'Evidence chain accepted.'
-    : 'Missing: ' + result.missing_categories.join(', ');
-  refresh();
 };
 
 preflight();
