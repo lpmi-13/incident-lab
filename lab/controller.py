@@ -204,6 +204,24 @@ CREDENTIAL_ID = r"cred_[a-f0-9]{16}"
 # Seconds a client may be offline because of the learner's key changes: none in production, and
 # under a minute in test, where the disruption is still reported in the debrief.
 OUTAGE_ALLOWANCE = {"prod": 0, "test": 60}
+# The customer's ticket opens each incident. It never names the environment: finding it is part
+# of the work. Reporters are never principals, so a name in a ticket is not a lead to a key.
+REPORTER_FIRST = ("Dana", "Ari", "Jules", "Imani", "Noor", "Theo", "Lena", "Malik")
+REPORTER_LAST = ("Ortiz", "Lindqvist", "Brennan", "Haddad", "Iwata", "Moreau", "Novak", "Reyes")
+TICKETS = {
+    "support_export": ("An export we didn't start",
+                       "Hi, our account activity shows a full data export that nobody on our team "
+                       "started. We haven't given anyone new access. Can you find out who ran it and "
+                       "make sure it can't happen again?"),
+    "worker_bundle": ("A very large export from our account",
+                      "We were just notified that an export of 50,000 rows from our account finished. "
+                      "Our scheduled exports are about 1,200 rows, and nobody here asked for this one. "
+                      "Can you check what happened?"),
+    "release_trace": ("A credit we didn't ask for",
+                      "Our account shows a $2,000.00 credit that was approved a few minutes ago. We "
+                      "didn't request one, and our usual adjustments are much smaller. Could someone "
+                      "look into it?"),
+}
 RULES = ["Change only keys that were exposed. Rolling or revoking any other key, in either environment, ends the exercise as failed.",
          "Keep clients working. A production client rejected before it uses its new key fails the exercise; in test, a disruption under a minute is allowed."]
 
@@ -1100,22 +1118,32 @@ class Controller:
                            if disrupted_seconds(record, now) > 0],
         }
 
+    def ticket(self):
+        if not self.state.get("incident_at"):
+            return None
+        target = self.key(self.state["target_ids"][0])
+        tenant_id = next(p["tenant_id"] for p in self.state["principals"]
+                         if p["principal_id"] == target["principal_id"])
+        rng = random.Random(self.state["seed"] + ":ticket")
+        subject, body = TICKETS[self.state["template"]]
+        return {"reference": "T-" + str(rng.randint(1000, 9999)),
+                "reporter": rng.choice(REPORTER_FIRST) + " " + rng.choice(REPORTER_LAST),
+                "organization": next(t["name"] for t in self.state["tenants"] if t["tenant_id"] == tenant_id),
+                "subject": subject, "body": body, "received_at": iso(self.state["incident_at"])}
+
     def public_status(self):
         phase = self.state["phase"]
         lead = {
-            "support_export": ("A colleague noticed export activity from an unfamiliar client and wants a second opinion.",
-                               "Compare successful tenant exports, then follow a request ID to the gateway."),
-            "worker_bundle": ("A colleague noticed an unusually large tenant export and wants a second opinion.",
-                              "Compare successful tenant exports and check the row count."),
-            "release_trace": ("A colleague noticed an unusually large credit approval and wants a second opinion.",
-                              "Compare successful credit approvals and check the amount."),
+            "support_export": "Compare successful tenant exports, then follow a request ID to the gateway.",
+            "worker_bundle": "Compare successful tenant exports and check the row count.",
+            "release_trace": "Compare successful credit approvals and check the amount.",
         }[self.state["template"]]
         event = "credit_approved" if self.state["template"] == "release_trace" else "tenant_export"
         result = {"phase": phase, "scenario_number": self.state.get("scenario_number", 1),
-                  "alert": "Elevated privileged activity needs investigation" if phase == "incident" else None,
                   "started_at": self.state["started_at"], "incident_at": self.state["incident_at"],
                   "logs_ready": bool(self.state.get("logs_ready")),
-                  "lead": {"message": lead[0], "instruction": lead[1],
+                  "ticket": self.ticket() if phase != "provisioning" else None,
+                  "lead": {"instruction": lead,
                            "query": f"stream:platform-audit event:{event} outcome:success"},
                   "rules": RULES,
                   "session_notice": "Free-tier sessions may end after 20 minutes without an open platform terminal."}
@@ -1203,12 +1231,6 @@ class Handler(BaseHTTPRequestHandler):
         return data
 
     def do_GET(self):
-        if self.path in ("/", "/room"):
-            return self.static("room.html", "text/html; charset=utf-8")
-        if self.path == "/static/room.css":
-            return self.static("room.css", "text/css; charset=utf-8")
-        if self.path == "/static/room.js":
-            return self.static("room.js", "application/javascript; charset=utf-8")
         if self.path == "/healthz":
             return self.respond(200, {"status": "ok"})
         if self.path == "/api/preflight":
@@ -1219,7 +1241,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, {"ready": False, "checks": {"dependencies": False}})
         if self.path == "/api/status":
             return self.respond(200, self.controller.public_status())
-        if self.path in ("/console", "/console/") or self.path.startswith("/console/"):
+        page = self.path.split("?", 1)[0]
+        if page in ("/", "/room", "/console", "/console/") or page.startswith("/console/"):
             return self.ui_file("index.html")
         match = re.fullmatch(r"/assets/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.[a-z0-9]+)", self.path)
         if match:
@@ -1244,9 +1267,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, {"hint": hints[max(0, min(2, tier - 1))] if phase == "incident" else "Start the exercise first."})
         return self.respond(404, {"error": "not_found"})
 
-    def static(self, name, content_type):
-        raw = (Path(__file__).parent / "static" / name).read_bytes()
-        self.send_bytes(raw, content_type)
 
     def send_bytes(self, raw, content_type, cache="no-store"):
         self.send_response(200)

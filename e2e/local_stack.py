@@ -193,9 +193,15 @@ def main():
             raise AssertionError("the evidence form still answers")
         except HTTPError as error:
             assert error.code == 404
+        # The Room and the key console are one browser app, served at / and /console/.
+        for page in ("/", "/console/"):
+            with urlopen("http://127.0.0.1:58081" + page, timeout=5) as response:
+                assert response.status == 200 and b'id="root"' in response.read()
+        # The customer's ticket opens the incident without naming its environment.
+        ticket = get("http://127.0.0.1:58081/api/status")[1]["ticket"]
+        assert ticket["subject"] and ticket["organization"]
+        assert not any(word in json.dumps(ticket).lower() for word in ("prod", "test"))
         # The key console finds the leaked key's record by its hash and acts as the learner.
-        with urlopen("http://127.0.0.1:58081/console/", timeout=5) as response:
-            assert response.status == 200 and b'id="root"' in response.read()
         target = next(c for c in state["credentials"] if c["credential_id"] == state["target_ids"][0])
         listing = get("http://127.0.0.1:58081/api/console/keys")[1]
         assert target["secret"] not in json.dumps(listing)

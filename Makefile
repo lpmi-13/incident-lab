@@ -23,7 +23,6 @@ images: prepare .build/images/api.tar
 
 check:
 	python3 -m py_compile lab/*.py tools/*.py
-	node --check lab/static/room.js
 	cd ui && npm run type-check && npm test
 
 # The browser app for a local controller (UI_DIR=ui/dist); the ops image builds its own copy.

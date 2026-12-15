@@ -474,10 +474,19 @@ def test_incident_resolves_through_the_console(tmp_path, monkeypatch, template, 
         assert call(room_url, f"/api/console/keys/{target_id}/roll", method="POST", data={})[1] == \
             {"error": "no_active_incident"}
         assert os.stat(tmp_path / "private.json").st_mode & 0o777 == 0o600
-        with urlopen(room_url + "/") as response:
-            html = response.read().decode()
-        assert "Incident Lab" in html
-        assert target_id not in html
+        # The same browser app serves the Room at / and the console at /console/.
+        (tmp_path / "ui").mkdir(exist_ok=True)
+        (tmp_path / "ui" / "index.html").write_text('<title>Incident Lab</title><div id="root"></div>')
+        for page in ("/", "/room", "/?from=tab", "/console/"):
+            with urlopen(room_url + page) as response:
+                assert 'id="root"' in response.read().decode()
+        # The ticket opens the incident without naming its environment, the keys or their owners.
+        ticket = call(room_url, "/api/status")[1]["ticket"]
+        assert ticket["subject"] and ticket["body"] and ticket["organization"] and ticket["reference"]
+        shown = json.dumps(ticket).lower()
+        assert not any(word in shown for word in ("prod", "test", "nw_live", "nw_test"))
+        assert not any(c["credential_id"] in shown for c in controller.state["credentials"])
+        assert ticket["reporter"] not in {p["display_name"] for p in controller.state["principals"]}
         assert call(room_url, "/api/preflight")[1]["ready"]
     finally:
         for server in servers:
@@ -680,8 +689,8 @@ def test_room_starts_a_new_scenario_only_by_json(tmp_path):
         status, result, _ = call(room_url, "/api/scenarios", method="POST", data={})
         assert status == 202 and result["phase"] == "provisioning" and result["scenario_number"] == 2
         assert call(room_url, "/api/end", method="POST")[0] == 409
-        with urlopen(room_url + "/") as response:
-            assert "data-new-scenario" in response.read().decode()
+        # Nothing of the old scenario is shown while the new one is prepared.
+        assert call(room_url, "/api/status")[1]["ticket"] is None
     finally:
         room.shutdown()
 

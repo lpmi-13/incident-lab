@@ -1,0 +1,496 @@
+/* The Room. One loud element: the customer's ticket, the only light surface on the page,
+   because it is the one thing that comes from outside the platform. Everything else is the
+   console kit, kept quiet. */
+
+.room {
+    --paper: #eef0fb;
+    --paper-ink: #161a36;
+    --paper-muted: #50577e;
+    --paper-rule: #cfd3ef;
+
+    min-height: 100vh;
+}
+
+.room-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    height: 56px;
+    padding: 0 24px;
+    border-bottom: 1px solid var(--border-faint);
+    background: var(--elevated);
+}
+
+.room-bar .brand {
+    padding: 0;
+    border: 0;
+}
+
+.room-bar-end {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    font-size: 13px;
+}
+
+.room-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 300px;
+    gap: 28px;
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 32px 24px 56px;
+}
+
+.room-main {
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+    min-width: 0;
+}
+
+/* ─── The ticket ─────────────────────────────────────────────────────────── */
+
+.ticket {
+    padding: 28px 36px 34px;
+    border-radius: 10px;
+    background: var(--paper);
+    color: var(--paper-ink);
+    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.6) inset, 0 18px 40px -24px rgba(0, 0, 0, 0.8);
+}
+
+.ticket-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--paper-rule);
+    color: var(--paper-muted);
+    font-size: 13px;
+}
+
+.ticket-ref {
+    font-size: 12px;
+}
+
+.ticket-subject {
+    max-width: 22ch;
+    margin: 22px 0 6px;
+    font-size: clamp(26px, 3.4vw, 36px);
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.015em;
+}
+
+.ticket-from {
+    margin: 0 0 18px;
+    color: var(--paper-muted);
+    font-size: 14px;
+}
+
+.ticket-body {
+    max-width: 60ch;
+    margin: 0;
+    font-size: 19px;
+    line-height: 1.6;
+}
+
+.ticket.waiting {
+    background: transparent;
+    color: var(--text);
+    border: 1px dashed var(--border-hover);
+    box-shadow: none;
+}
+
+.ticket.waiting .ticket-subject {
+    margin-top: 0;
+    max-width: none;
+    font-size: 24px;
+}
+
+.ticket.waiting .ticket-body {
+    color: var(--text-2);
+    font-size: 15px;
+}
+
+/* ─── Rules and guide ────────────────────────────────────────────────────── */
+
+.rules {
+    display: flex;
+    gap: 12px;
+    padding: 14px 18px;
+    border: 1px solid color-mix(in srgb, var(--status-warn) 35%, transparent);
+    border-radius: 8px;
+    background: var(--status-warn-tint);
+}
+
+.rules > svg {
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--status-warn);
+}
+
+.rules h2 {
+    margin: 0 0 4px;
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.rules ul {
+    margin: 0;
+    padding-left: 18px;
+    color: var(--text);
+}
+
+.rules li + li {
+    margin-top: 4px;
+}
+
+.guide h2,
+.debrief h2 {
+    margin: 0 0 14px;
+    font-size: 18px;
+    font-weight: 600;
+}
+
+.guide ol {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    counter-reset: step;
+}
+
+.guide li {
+    position: relative;
+    padding: 0 0 22px 44px;
+    counter-increment: step;
+}
+
+.guide li::before {
+    content: counter(step);
+    position: absolute;
+    left: 0;
+    top: 0;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border: 1px solid var(--border-hover);
+    border-radius: 50%;
+    color: var(--text-bright);
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.guide li:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 14px;
+    top: 34px;
+    bottom: 6px;
+    width: 1px;
+    background: var(--border-faint);
+}
+
+.guide h3 {
+    margin: 3px 0 0;
+    font-size: 15px;
+    font-weight: 600;
+}
+
+.guide p {
+    max-width: 68ch;
+    margin: 8px 0;
+    color: var(--text-2);
+}
+
+.guide p.guide-aim {
+    margin-top: 0;
+    color: var(--text);
+}
+
+.guide .copy-field {
+    max-width: 640px;
+    margin: 8px 0;
+}
+
+.guide .copy-field input {
+    border-color: var(--border);
+    font-size: 12px;
+}
+
+code {
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: var(--raised);
+    font-family: var(--mono);
+    font-size: 12px;
+}
+
+.room-footnote {
+    margin: 8px 0 0;
+    color: var(--text-3);
+    font-size: 12px;
+}
+
+/* ─── Debrief ────────────────────────────────────────────────────────────── */
+
+.debrief {
+    padding: 24px 28px;
+    border: 1px solid var(--border);
+    border-top: 3px solid var(--status-neutral);
+    border-radius: 8px;
+    background: var(--surface);
+}
+
+.debrief.ok {
+    border-top-color: var(--status-ok);
+}
+
+.debrief.error {
+    border-top-color: var(--status-error);
+}
+
+.debrief h2 {
+    margin-bottom: 6px;
+    font-size: 22px;
+}
+
+.debrief h3 {
+    margin: 22px 0 8px;
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.debrief p {
+    max-width: 70ch;
+    margin: 6px 0;
+}
+
+.debrief-reason {
+    color: var(--text-bright);
+}
+
+.key-cell {
+    display: inline-flex;
+    flex-direction: column;
+    line-height: 1.35;
+}
+
+.key-cell .muted {
+    font-size: 12px;
+}
+
+.debrief .key-name {
+    color: var(--text-bright);
+}
+
+.debrief .table td {
+    white-space: normal;
+    vertical-align: top;
+}
+
+.debrief .table td:first-child,
+.debrief .table td:nth-child(4),
+.debrief .table td:last-child {
+    white-space: nowrap;
+}
+
+.debrief-keys,
+.debrief-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.debrief-keys li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 14px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border-faint);
+}
+
+.debrief-list li + li {
+    margin-top: 4px;
+}
+
+.debrief .table-scroll {
+    border: 1px solid var(--border-faint);
+    border-radius: 6px;
+}
+
+.debrief .facts > div {
+    display: contents;
+}
+
+.evidence-id {
+    display: block;
+    font-size: 12px;
+}
+
+.debrief .button.primary {
+    margin-top: 20px;
+}
+
+/* ─── Side rail ──────────────────────────────────────────────────────────── */
+
+.room-rail {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.rail-panel {
+    padding: 14px 16px;
+    border: 1px solid var(--border-faint);
+    border-radius: 8px;
+    background: var(--surface);
+}
+
+.rail-panel h2 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 10px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-bright);
+}
+
+.rail-panel p {
+    margin: 6px 0 0;
+    font-size: 13px;
+}
+
+.tool {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0 -8px;
+    padding: 8px;
+    border-radius: 6px;
+    color: var(--text);
+    text-decoration: none;
+}
+
+a.tool:hover {
+    background: var(--hover-lg);
+}
+
+.tool > svg:first-child {
+    flex-shrink: 0;
+    color: var(--accent);
+}
+
+.tool > span {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.tool strong {
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.tool span span {
+    color: var(--text-2);
+    font-size: 12px;
+}
+
+.tool.disabled {
+    opacity: 0.55;
+}
+
+.tool .external {
+    flex-shrink: 0;
+    color: var(--text-3);
+}
+
+.outcome.ok {
+    border-color: color-mix(in srgb, var(--status-ok) 40%, transparent);
+}
+
+.outcome.error {
+    border-color: color-mix(in srgb, var(--status-error) 40%, transparent);
+}
+
+.rail-panel .dot {
+    flex-shrink: 0;
+}
+
+.dot.ok {
+    background: var(--status-ok);
+}
+
+.dot.info {
+    background: var(--status-info);
+}
+
+.dot.error {
+    background: var(--status-error);
+}
+
+.dot.neutral {
+    background: var(--status-neutral);
+}
+
+.health {
+    display: grid;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 13px;
+}
+
+.health li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.hints {
+    margin: 0 0 10px;
+    padding-left: 18px;
+    font-size: 13px;
+}
+
+.hints li + li {
+    margin-top: 6px;
+}
+
+.session-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.small {
+    font-size: 12px;
+}
+
+.nowrap {
+    white-space: nowrap;
+}
+
+@media (max-width: 960px) {
+    .room-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .ticket {
+        padding: 22px 22px 26px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    * {
+        transition: none !important;
+    }
+}

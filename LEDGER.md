@@ -7,7 +7,7 @@ This file is the local handoff record. Update it immediately after each discrete
 - The implementation is in this repository. The owner-only iximiuz playground is `incident-lab-2a99a5d5` at `https://labs.iximiuz.com/playgrounds/incident-lab-2a99a5d5`. Its manifest uses five neutral-name digest-pinned GHCR rootfs packages and the default Support export scenario. The superseded playground and all five superseded packages have been removed.
 - Authored live runs completed Support export one-key, Worker bundle one-key and two-key, and Release trace two-key. Live rotation, interruption, deleted-key repair, two-key failure after one containment, recovery from paused ingestion, and baseline maintenance were observed. The latest full PostgreSQL-backed suite passed on 2026-12-14 (`53 passed`, after redesign phase 1).
 - The user clarified on 2026-12-05 that the remaining acceptance check is an automated start-to-remediation run, not an independent blind learner study. A fresh run of the current published playground passed that check with indexed-log discovery and exact-key remediation. The separate 35–45-minute open-browser-terminal behavior has not been measured. Room containment, tab changes and the in-place new-scenario control were published by the user as v4 on 2026-12-14; the new-scenario probe passed live on that version (see the live validation history). The user then published v5 on 2026-12-14 with the SIGTERM handlers, and `playground/manifest.yaml` pins v5. A live run of v5 passed the new-scenario probe, prompt pod shutdown and a headless-browser check of the new-scenario button (see the live validation history). On 2026-12-14 the user published redesign phase 1 as v6, which could not start a run: the controller waited for scope-grant events that the key service never ships to the index. The user published the fix as v7 on 2026-12-15. Only the ops image changed, and the local manifest and remote playground pin the same `rootfs:v7` digests. **v7 passed its live check on 2026-12-15** (see the live validation history): boot, gateway, index, bindings, the hash path, all three templates (including the first service-key rotation against a real Secret), three in-place resets, and memory. Generated secrets and evidence submissions are under ignored `.build/`.
-- The next major work is the redesign agreed with the user on 2026-12-14 (see **Redesign plan** below). Phase 1 (key service, gateway, actor attribution) is built and passes local and live checks as v7. Phases 2 (test environment, `c03be46`), 3 (key console, `18b5e61`) and 4 (evaluator) are built and pass local checks; none is published yet. The user asked on 2026-12-15 to complete further phases before the next publish and a fuller live test, with one commit per phase on branch `auth-redesign`. The old Room stays until phase 5 rebuilds it; it no longer has the evidence form, and the `keys` CLI is gone.
+- The next major work is the redesign agreed with the user on 2026-12-14 (see **Redesign plan** below). Phase 1 (key service, gateway, actor attribution) is built and passes local and live checks as v7. Phases 2 (test environment, `c03be46`), 3 (key console, `18b5e61`), 4 (evaluator, `ca96522`) and 5 (Room) are built and pass local checks; none is published yet. The user asked on 2026-12-15 to complete further phases before the next publish and a fuller live test, with one commit per phase on branch `auth-redesign`. Phase 6 waits on the open scenario questions.
 
 ## Completed
 
@@ -195,6 +195,23 @@ This file is the local handoff record. Update it immediately after each discrete
   - `make images` and `e2e/local_stack.py` passed with `--env prod` and `--env test`: the run resolves with a debrief, and in the new scenario, revoking the target's twin fails the run as `wrong_key` and names it.
   - The client-line query ran against the VictoriaLogs binary from the ops image (v1.156.0) with inserted lines: the outage spans came out as expected. (The local stack's controller runs without `LOG_URL`, so the e2e does not cover this.)
 - **Not checked:** outage detection against real k3s clients, and any of this on a live run.
+
+### 2026-12-15 — Redesign phase 5: Room (local)
+
+- **One browser app.** The controller serves `ui/dist/index.html` at `/`, `/room` and `/console/…`; the app picks the Room or the console from the path. The old static Room (`lab/static/`) is gone.
+- **Ticket.** `/api/status` has a `ticket` once the incident starts (reference, reporter, organization, subject, body, received time). The text is per template and in the customer's voice; it never names the environment, a key or an owner. Reporters come from their own name list, never a principal's, so a name is not a lead. The organization is the tenant of the first exposed key's owner. The colleague's lead message is gone; `lead` keeps the instruction and the log query.
+- **Layout** (frontend-design brief; the floci kit's indigo, Sora, Space Mono only for IDs and commands):
+  - The ticket is the hero and the only light surface on the page (a cool paper, `#eef0fb`), because it is the one thing that comes from outside the platform. Before an incident it is a dashed placeholder ("No ticket yet", or "Preparing a new scenario").
+  - Under it, the rules ("Before you change a key"), then the fixed guide: Investigate, Isolate, Remediate, with copyable `sha256sum`, `kubectl patch secret` and `rollout restart` commands. It is a numbered sequence, not a tracker.
+  - The side rail: tools (flagged log search, enabled once indexed; key console; the edge-01 terminal), a status panel (waiting, ticket open with what is still missing, fix holding, resolved, failed with the reason, ended), service health from `/api/preflight`, three hints, and the session controls. End and new scenario confirm in a dialog, not `window.confirm`.
+  - When the run is over, the debrief replaces the rules and guide: the outcome (resolved in N minutes, or failed with the key named, or ended), what happened and where, the exposed keys, the learner's changes with a verdict per change, disruption, the evidence IDs and the seed.
+  - Below 960 px the rail stacks under the main column.
+- **Check:**
+  - `make check` passed: `tsc` and vitest with 13 tests. The 7 new Room tests cover the ticket naming no environment, rules before the guide and its three steps, the log link only once indexed, the waiting state, health and three hints in order, ending through the dialog, the wrong-key debrief naming the key, and a new scenario clearing hints.
+  - The PostgreSQL-backed suite passed (`91 passed`). The incident test now checks that `/`, `/room` and `/console/` serve the app, and that the ticket names no environment, key or principal for every template and environment.
+  - `make images` and `e2e/local_stack.py` passed with `--env test` and `--env prod`. They now also load `/` and check the ticket. The ops image has no `lab/static`.
+  - Screenshots in headless Chromium of the incident, waiting, failed and resolved states at 1440 px, and the incident at 390 px, from a preview server with a real scenario's world. There were no page or console errors.
+- **Not checked:** the Room on a live run through the iximiuz tab proxy.
 
 ## Live validation history
 
@@ -532,7 +549,7 @@ Each phase needs its own passing check before it counts as done. Phases 1–5 do
 2. **Test environment:** the test namespace, the `env` field and stream field, the test gateway, seeded target environment and decoys. Measure free-tier memory on a live run. **Built and checked locally 2026-12-15** (see Completed); the live check and memory measurement need a publish.
 3. **Key console:** roll-with-grace, revoke, hash search and audit. Remove the `keys` CLI. **Built and checked locally 2026-12-15** (see Completed).
 4. **Evaluator:** the resolved and failed rules plus outage timing. Remove the evidence form and gate. **Built and checked locally 2026-12-15** (see Completed).
-5. **Room:** rebuild it on the floci kit.
+5. **Room:** rebuild it on the floci kit. **Built and checked locally 2026-12-15** (see Completed).
 6. **Scenarios and probes:** the three scenarios once settled, the reset extended, `tools/live_e2e.py` and `tools/live_new_scenario_probe.py` rewritten, then a live run.
 
 ## Queue
