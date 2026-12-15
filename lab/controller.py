@@ -197,6 +197,38 @@ RESTART_ON_RESET = {PLATFORM_NAMESPACE: ("auth-api",),
                     **{env: ("platform-api", *SERVICES) for env in ENVS}}
 # About a third of new scenarios happen in the test environment.
 TEST_ENV_SHARE = 1 / 3
+# How long the old key keeps working after a roll in the key console. None keeps it active
+# until the learner revokes it.
+GRACE_CHOICES = (0, 300, 900, 3600, None)
+CREDENTIAL_ID = r"cred_[a-f0-9]{16}"
+
+
+def iso(value):
+    """A timestamp as ISO 8601 UTC with milliseconds, which every browser parses."""
+    if not value:
+        return None
+    stamp = datetime.fromisoformat(str(value))
+    return stamp.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def key_status(row, now=None):
+    """What the gateway would do with a key now: revoked and expired keys are both rejected."""
+    if row["state"] == "revoked":
+        return "revoked"
+    if row.get("expires_at"):
+        expired = datetime.fromisoformat(str(row["expires_at"])) <= (now or utcnow())
+        return "expired" if expired else "expiring"
+    return "active"
+
+
+def console_row(row):
+    """A key as the console shows it: its hash and metadata, never the key or any part of it."""
+    return {"credential_id": row["credential_id"], "owner": row["display_name"],
+            "kind": row["kind"], "name": row["name"], "env": row["env"],
+            "key_hash": row["key_hash"], "scopes": list(row["scopes"]),
+            "status": key_status(row), "replaces_id": row.get("replaces_id"),
+            **{field: iso(row.get(field)) for field in
+               ("created_at", "last_used_at", "expires_at", "revoked_at")}}
 
 
 def choose_variant(seed: bytes) -> tuple[str, bool]:
@@ -511,7 +543,9 @@ class Controller:
         journeys = []
         for env in ENVS:
             sample = next(c for c in self.state["credentials"] if c.get("env", "prod") == env
-                          and c.get("state", "active") == "active" and not c.get("expires_at"))
+                          and c.get("state", "active") == "active" and not c.get("expires_at")
+                          and not c.get("superseded_by")
+                          and c["credential_id"] not in self.state["target_ids"])
             request_id = uuid.uuid4().hex
             ok = call(self.edge_urls[env], "/v1/catalog", secret=sample["secret"],
                       request_id=request_id)[0] == 200
@@ -635,7 +669,8 @@ class Controller:
         # Deterministic cohort order, varied request IDs and realistic rejected traffic.
         human_ids = {p["principal_id"] for p in self.state["principals"] if p["kind"] == "human"}
         active = [c for c in self.state["credentials"] if c["principal_id"] in human_ids
-                  and c.get("state", "active") == "active" and not c.get("expires_at")]
+                  and c.get("state", "active") == "active" and not c.get("expires_at")
+                  and not c.get("superseded_by")]
         index = int(time.time()) % len(active)
         key = active[index]
         tenant_id = next(p["tenant_id"] for p in self.state["principals"] if p["principal_id"] == key["principal_id"])
@@ -751,70 +786,86 @@ class Controller:
                 missing.append(name + " evidence")
         return {"accepted": not missing, "missing_categories": missing}
 
-    def credential_for_containment(self, credential_id):
-        if (self.state["phase"] not in ("incident", "complete") or
-                not self.state.get("evidence_accepted")):
-            return 409, {"error": "submit_evidence_first"}
-        if credential_id not in self.state["target_ids"]:
-            return 404, {"error": "credential_not_in_accepted_evidence"}
-        try:
-            status, row, _ = call(self.auth_url, "/v1/keys/" + credential_id,
-                                  token=self.admin_token)
-        except (URLError, OSError):
-            return 503, {"error": "credential_unavailable"}
-        if status != 200:
-            return 503, {"error": "credential_unavailable"}
-        return 200, {field: row[field] for field in
-                     ("credential_id", "display_name", "kind", "name", "env", "state", "scopes")}
+    # Key console: the learner's only way to change keys. Every change goes to the key service
+    # as the learner, so its audit records who did what.
 
-    def rotate_human_credential(self, credential_id):
-        if self.state["phase"] != "incident":
-            return 409, {"error": "incident_not_active"}
-        status, row = self.credential_for_containment(credential_id)
+    def console_keys(self):
+        status, result, _ = call(self.auth_url, "/v1/keys", token=self.admin_token)
         if status != 200:
-            return status, row
-        if row["kind"] != "human":
-            return 409, {"error": "service_requires_rotation"}
-        if row["state"] not in ("active", "revoked"):
-            return 409, {"error": "credential_not_active"}
-        rotations = self.state.setdefault("human_rotations", {})
-        replacement = rotations.get(credential_id)
-        owner = self.key(credential_id)["principal_id"]
-        try:
-            if replacement:
-                status, current, _ = call(self.auth_url, "/v1/keys/" + replacement["credential_id"],
-                                           token=self.admin_token)
-                if status != 200 or current.get("state") != "active":
-                    replacement = None
-            if not replacement:
-                status, replacement, _ = call(self.auth_url, "/v1/keys/" + credential_id + "/roll",
-                                               method="POST", token=self.admin_token, actor=LEARNER,
-                                               data={})
-                if status != 200:
-                    return 503, {"error": "replacement_unavailable"}
-                rotations[credential_id] = replacement
-                self.save()
-            edge = self.edge_for(replacement["key"])
-            status, identity, _ = call(edge, "/v1/whoami", secret=replacement["key"])
-            if status != 200 or identity.get("principal_id") != owner:
-                return 503, {"error": "replacement_unavailable"}
-            if row["state"] == "active":
-                status, _, _ = call(self.auth_url, "/v1/keys/" + credential_id + "/revoke",
-                                     method="POST", token=self.admin_token, actor=LEARNER)
-                if status != 200:
-                    status, current, _ = call(self.auth_url, "/v1/keys/" + credential_id,
-                                               token=self.admin_token)
-                    if status != 200 or current.get("state") != "revoked":
-                        return 503, {"error": "revocation_unavailable"}
-            old_status, _, _ = call(edge, "/v1/whoami", secret=self.key(credential_id)["secret"])
-            new_status, _, _ = call(edge, "/v1/catalog", secret=replacement["key"])
-            if old_status != 401 or new_status != 200:
-                return 503, {"error": "rotation_verification_unavailable"}
-        except (URLError, OSError):
-            return 503, {"error": "rotation_unavailable"}
-        return 200, {"credential_id": credential_id, "state": "revoked",
-                     "replacement_id": replacement["credential_id"],
-                     "replacement_secret": replacement["key"]}
+            raise RuntimeError("key roster unavailable")
+        return {"keys": [console_row(row) for row in result["keys"]],
+                "phase": self.state["phase"],
+                "actions_enabled": self.state["phase"] == "incident",
+                "grace_choices": list(GRACE_CHOICES)}
+
+    def console_key(self, credential_id):
+        status, row, _ = call(self.auth_url, "/v1/keys/" + credential_id, token=self.admin_token)
+        if status == 404:
+            return 404, {"error": "key_not_found"}
+        if status != 200:
+            raise RuntimeError("key unavailable")
+        status, history, _ = call(self.auth_url, "/v1/keys/" + credential_id + "/events",
+                                  token=self.admin_token)
+        if status != 200:
+            raise RuntimeError("key history unavailable")
+        events = [{"event_id": event["event_id"], "occurred_at": iso(event["occurred_at"]),
+                   "event": event["event"], "actor_kind": event["actor_kind"],
+                   "actor_name": event["actor_name"], "details": event["details"]}
+                  for event in history["events"]]
+        return 200, {"key": console_row(row), "events": events}
+
+    def console_roll(self, credential_id, grace_seconds):
+        if self.state["phase"] != "incident":
+            return 409, {"error": "no_active_incident"}
+        if not (grace_seconds is None or
+                (type(grace_seconds) is int and grace_seconds in GRACE_CHOICES)):
+            return 400, {"error": "unsupported_grace_period"}
+        data = {} if grace_seconds is None else {"grace_seconds": grace_seconds}
+        status, replacement, _ = call(self.auth_url, "/v1/keys/" + credential_id + "/roll",
+                                      method="POST", token=self.admin_token, actor=LEARNER, data=data)
+        if status == 404:
+            return 404, {"error": "key_not_found"}
+        if status != 200:
+            raise RuntimeError("roll unavailable")
+        self.record_learner_roll(credential_id, replacement, grace_seconds)
+        # The new key is shown once, to the learner who rolled it.
+        return 200, {"credential_id": replacement["credential_id"], "key": replacement["key"],
+                     "replaces_id": credential_id, "old_expires_at": iso(replacement["old_expires_at"])}
+
+    def record_learner_roll(self, old_id, replacement, grace_seconds):
+        old = next((c for c in self.state["credentials"] if c["credential_id"] == old_id), None)
+        kind = next((p["kind"] for p in self.state["principals"]
+                     if old and p["principal_id"] == old["principal_id"]), None)
+        self.state.setdefault("learner_rolls", []).append(
+            {"old_id": old_id, "replacement_id": replacement["credential_id"],
+             "grace_seconds": grace_seconds, "at": utcnow().isoformat()})
+        if old and kind == "human":
+            # A person picks up their new key at once: the console hands it over, and their own
+            # traffic moves to it. A service waits for its Secret to be patched.
+            self.state["credentials"].append({"credential_id": replacement["credential_id"],
+                                              "principal_id": old["principal_id"],
+                                              "name": old["name"], "env": old.get("env", "prod"),
+                                              "secret": replacement["key"],
+                                              "scopes": list(old["scopes"]),
+                                              "replaces_id": old_id})
+            old["superseded_by"] = replacement["credential_id"]
+        self.save()
+
+    def console_revoke(self, credential_id):
+        if self.state["phase"] != "incident":
+            return 409, {"error": "no_active_incident"}
+        status, row, _ = call(self.auth_url, "/v1/keys/" + credential_id, token=self.admin_token)
+        if status == 404:
+            return 404, {"error": "key_not_found"}
+        if status != 200:
+            raise RuntimeError("key unavailable")
+        if row["state"] == "revoked":
+            return 409, {"error": "already_revoked"}
+        status, result, _ = call(self.auth_url, "/v1/keys/" + credential_id + "/revoke",
+                                 method="POST", token=self.admin_token, actor=LEARNER)
+        if status != 200:
+            raise RuntimeError("revocation unavailable")
+        return 200, {"credential_id": credential_id, "status": "revoked"}
 
     def bindings_healthy(self, actual, services):
         recent = {row["credential_id"]: row["last_success"] for row in services}
@@ -956,8 +1007,14 @@ class Controller:
         return result
 
 
+UI_TYPES = {".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8", ".woff2": "font/woff2", ".woff": "font/woff",
+            ".svg": "image/svg+xml", ".json": "application/json"}
+
+
 class Handler(BaseHTTPRequestHandler):
     controller: Controller
+    ui_dir = "/opt/incident-lab/ui"
 
     def log_message(self, format, *args):
         pass  # Never put private controller state into learner-visible logs.
@@ -975,7 +1032,10 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         if length > 8192:
             raise ValueError("body too large")
-        return json.loads(self.rfile.read(length) or b"{}")
+        data = json.loads(self.rfile.read(length) or b"{}")
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        return data
 
     def do_GET(self):
         if self.path in ("/", "/room"):
@@ -994,11 +1054,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, {"ready": False, "checks": {"dependencies": False}})
         if self.path == "/api/status":
             return self.respond(200, self.controller.public_status())
-        match = re.fullmatch(r"/api/credentials/(cred_[a-f0-9]{16})", self.path)
+        if self.path in ("/console", "/console/") or self.path.startswith("/console/"):
+            return self.ui_file("index.html")
+        match = re.fullmatch(r"/assets/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.[a-z0-9]+)", self.path)
         if match:
-            with self.controller.lock:
-                status, result = self.controller.credential_for_containment(match.group(1))
-            return self.respond(status, result)
+            return self.ui_file("assets/" + match.group(1))
+        try:
+            if self.path == "/api/console/keys":
+                return self.respond(200, self.controller.console_keys())
+            match = re.fullmatch(r"/api/console/keys/(" + CREDENTIAL_ID + ")", self.path)
+            if match:
+                return self.respond(*self.controller.console_key(match.group(1)))
+        except (RuntimeError, URLError, OSError, KeyError):
+            return self.respond(503, {"error": "key_service_unavailable"})
         if self.path == "/api/hint":
             phase = self.controller.state["phase"]
             tier = int(self.headers.get("X-Hint-Tier", "1"))
@@ -1013,25 +1081,44 @@ class Handler(BaseHTTPRequestHandler):
 
     def static(self, name, content_type):
         raw = (Path(__file__).parent / "static" / name).read_bytes()
+        self.send_bytes(raw, content_type)
+
+    def send_bytes(self, raw, content_type, cache="no-store"):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.end_headers()
         self.wfile.write(raw)
 
+    def ui_file(self, name):
+        """A file of the built browser app. Hashed asset names never change, so they cache."""
+        path = Path(self.ui_dir) / name
+        if not path.is_file():
+            return self.respond(404, {"error": "not_found"})
+        content_type = UI_TYPES.get(path.suffix, "application/octet-stream")
+        cache = "public, max-age=31536000, immutable" if name.startswith("assets/") else "no-store"
+        return self.send_bytes(path.read_bytes(), content_type, cache)
+
+    def json_request(self):
+        # Every change is JSON-only, so a plain cross-site form cannot make it.
+        return self.headers.get("Content-Type", "").split(";", 1)[0] == "application/json"
+
     def do_POST(self):
         try:
-            match = re.fullmatch(r"/api/credentials/(cred_[a-f0-9]{16})/rotate", self.path)
+            match = re.fullmatch(r"/api/console/keys/(" + CREDENTIAL_ID + ")/(roll|revoke)", self.path)
             if match:
-                if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
+                if not self.json_request():
                     return self.respond(415, {"error": "json_required"})
+                body = self.body()
                 with self.controller.lock:
-                    status, result = self.controller.rotate_human_credential(match.group(1))
-                return self.respond(status, result)
+                    if match.group(2) == "roll":
+                        return self.respond(*self.controller.console_roll(
+                            match.group(1), body.get("grace_seconds")))
+                    return self.respond(*self.controller.console_revoke(match.group(1)))
             if self.path == "/api/scenarios":
                 # Destructive: JSON-only so a plain cross-site form cannot discard a run.
-                if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
+                if not self.json_request():
                     return self.respond(415, {"error": "json_required"})
                 return self.respond(202, self.controller.new_scenario())
             if self.path == "/api/start":
@@ -1079,6 +1166,7 @@ def main():
         log_service=os.environ.get("LOG_SERVICE", "victoria-logs"),
         manifest_dir=os.environ.get("MANIFEST_DIR", "/opt/incident-lab/manifests") or None,
     )
+    Handler.ui_dir = os.environ.get("UI_DIR", Handler.ui_dir)
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), Handler).serve_forever()
 
 

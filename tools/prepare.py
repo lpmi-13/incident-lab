@@ -45,7 +45,6 @@ def main():
           "APP_URL=http://app-01:30080\nAUTH_URL=http://app-01:30081\nEDGE_URL=http://edge-01\n"
           "TEST_APP_URL=http://app-01:30082\nTEST_EDGE_URL=http://edge-01:8080\n"
           "DIAGNOSTICS_URL=http://edge-01:8090\n")
-    write("admin-token", c["admin_token"] + "\n")
     server = {"token": c["k3s_join"], "node-name": "app-01", "node-ip": "172.16.0.11",
               "flannel-iface": "eth0", "tls-san": ["app-01"], "disable": ["traefik", "servicelb"],
               "disable-helm-controller": True, "kube-apiserver-arg": ["token-auth-file=/etc/rancher/k3s/tokens.csv"]}

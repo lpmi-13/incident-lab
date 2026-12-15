@@ -1,0 +1,345 @@
+/* Key console: the parts the floci kit has no equivalent for. */
+
+.env-switch {
+    display: inline-flex;
+    flex-shrink: 0;
+    padding: 2px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+}
+
+.env-option {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 13px;
+}
+
+.env-option:hover {
+    color: var(--text);
+}
+
+.env-option.prod[aria-checked="true"] {
+    background: var(--raised-hover);
+    color: var(--text-bright);
+    font-weight: 600;
+}
+
+.env-option.test[aria-checked="true"] {
+    background: var(--test);
+    color: var(--test-ink);
+    font-weight: 600;
+}
+
+/* Test mode is unmistakable everywhere: a band under the top bar and a teal edge on the shell. */
+.app.env-test .shell {
+    box-shadow: inset 0 3px 0 var(--test);
+}
+
+.test-band {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 18px;
+    background: var(--test-tint);
+    border-bottom: 1px solid var(--test-border);
+    color: var(--test);
+    font-size: 13px;
+}
+
+.test-band strong {
+    font-weight: 700;
+}
+
+.test-band code {
+    color: var(--text);
+}
+
+.env-tag {
+    display: inline-block;
+    padding: 1px 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    font-size: 12px;
+    color: var(--text);
+}
+
+.env-tag.test {
+    border-color: var(--test-border);
+    background: var(--test-tint);
+    color: var(--test);
+}
+
+.filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.filter {
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 12px;
+}
+
+.filter:hover {
+    color: var(--text);
+    border-color: var(--border-hover);
+}
+
+.filter[aria-pressed="true"] {
+    background: var(--active-nav-bg);
+    border-color: var(--accent);
+    color: var(--text-bright);
+}
+
+.filter .count {
+    margin-left: 4px;
+    color: var(--text-3);
+    font-variant-numeric: tabular-nums;
+}
+
+.notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+    padding: 10px 14px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: 4px;
+    background: var(--elevated);
+}
+
+.table td {
+    white-space: nowrap;
+}
+
+.table td.id {
+    color: var(--text-2);
+    font-size: 12px;
+}
+
+.inspector .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.inspector .actions p {
+    margin: 0;
+}
+
+.facts .hash {
+    font-size: 12px;
+    line-height: 1.6;
+}
+
+.facts.compact {
+    gap: 6px 14px;
+}
+
+.link {
+    display: block;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--link);
+    text-align: left;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+.audit {
+    display: grid;
+    gap: 0;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.audit li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 12px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border-faint);
+    font-size: 13px;
+}
+
+.audit li:last-child {
+    border-bottom: 0;
+}
+
+.audit-who {
+    grid-column: 1;
+    color: var(--text-2);
+    font-size: 12px;
+}
+
+.audit-when {
+    grid-row: 1;
+    grid-column: 2;
+    color: var(--text-2);
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+/* Dialogs */
+.key-identity {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 16px;
+    margin: 0;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--elevated);
+}
+
+.key-identity.test {
+    border-color: var(--test-border);
+    box-shadow: inset 3px 0 var(--test);
+}
+
+.key-identity dt {
+    color: var(--text-2);
+    font-size: 12px;
+}
+
+.key-identity dd {
+    margin: 2px 0 0;
+    overflow-wrap: anywhere;
+}
+
+.grace {
+    display: grid;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+}
+
+.grace legend {
+    margin-bottom: 6px;
+    font-weight: 600;
+}
+
+.grace-option {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 10px;
+    border: 1px solid var(--border-faint);
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+.grace-option:has(input:checked) {
+    border-color: var(--accent);
+    background: var(--active-nav-bg);
+}
+
+.grace-option input {
+    accent-color: var(--accent);
+}
+
+.callout {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 4px;
+    font-size: 13px;
+}
+
+.callout.warn {
+    background: var(--status-warn-tint);
+    color: var(--status-warn);
+}
+
+.rule {
+    padding-top: 12px;
+    border-top: 1px solid var(--border-faint);
+    color: var(--text-2);
+    font-size: 12px;
+}
+
+.copy-field {
+    display: flex;
+    gap: 8px;
+}
+
+.copy-field input {
+    flex: 1;
+    min-width: 0;
+    height: 36px;
+    padding: 0 10px;
+    border: 1px solid var(--accent);
+    border-radius: 4px;
+    background: var(--bg);
+    color: var(--text-bright);
+    font-size: 13px;
+}
+
+.copy-field .button {
+    height: 36px;
+}
+
+.new-key {
+    width: min(600px, 100%);
+}
+
+.next-steps h3 {
+    margin: 0 0 4px;
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.next-steps pre {
+    margin: 8px 0;
+    padding: 10px 12px;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--bg);
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.6;
+}
+
+@media (max-width: 900px) {
+    .sidebar {
+        display: none;
+    }
+
+    .workbench.with-inspector {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .inspector {
+        position: static;
+    }
+
+    .page-header {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+
+    .topbar {
+        flex-wrap: wrap;
+        padding: 8px 12px;
+    }
+}

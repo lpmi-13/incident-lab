@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Run one scenario through local built images, the Nginx gateway's two listeners and the Room.
+"""Run one scenario through local built images, the Nginx gateway's two listeners, the Room
+and the key console.
 
 Pass --env test to put the first incident in the test environment (port 8080 listener).
 
@@ -8,6 +9,7 @@ resource limits. It starts only disposable Docker containers and stops them in a
 """
 
 import argparse
+import hashlib
 import json
 import subprocess
 import time
@@ -189,18 +191,27 @@ def main():
         assert get("http://127.0.0.1:58081/api/submit", method="POST",
                    payload={"credential_ids": state["target_ids"],
                             "event_ids": state["evidence"]})[1]["accepted"]
-        credential_path = "/api/credentials/" + state["target_ids"][0]
-        credential = get("http://127.0.0.1:58081" + credential_path)[1]
-        assert credential["kind"] == "human" and credential["state"] == "active"
-        assert credential["env"] == target_env
-        rotated = get("http://127.0.0.1:58081" + credential_path + "/rotate",
-                      method="POST", payload={})[1]
-        assert rotated["state"] == "revoked" and rotated["replacement_id"]
-        assert rotated["replacement_secret"].startswith(PREFIX_BY_ENV[target_env])
-        assert edge_status("/v1/whoami", rotated["replacement_secret"], target_env) == 200
+        # The key console finds the leaked key's record by its hash and acts as the learner.
+        with urlopen("http://127.0.0.1:58081/console/", timeout=5) as response:
+            assert response.status == 200 and b'id="root"' in response.read()
+        target = next(c for c in state["credentials"] if c["credential_id"] == state["target_ids"][0])
+        listing = get("http://127.0.0.1:58081/api/console/keys")[1]
+        assert target["secret"] not in json.dumps(listing)
+        record = next(row for row in listing["keys"]
+                      if row["key_hash"] == hashlib.sha256(target["secret"].encode()).hexdigest())
+        assert record["credential_id"] == target["credential_id"] and record["env"] == target_env
+        assert record["kind"] == "human" and record["status"] == "active"
+        key_path = "http://127.0.0.1:58081/api/console/keys/" + record["credential_id"]
+        rolled = get(key_path + "/roll", method="POST", payload={"grace_seconds": 300})[1]
+        assert rolled["key"].startswith(PREFIX_BY_ENV[target_env]) and rolled["old_expires_at"]
+        assert get(key_path + "/revoke", method="POST", payload={})[1]["status"] == "revoked"
+        assert edge_status("/v1/whoami", rolled["key"], target_env) == 200
         # The other environment's gateway rejects the replacement.
         other = "prod" if target_env == "test" else "test"
-        assert edge_status("/v1/whoami", rotated["replacement_secret"], other) == 401
+        assert edge_status("/v1/whoami", rolled["key"], other) == 401
+        audit = get(key_path)[1]["events"]
+        assert [e["actor_kind"] for e in audit if e["event"] in ("key_rolled", "key_revoked")] == \
+            ["learner", "learner"]
         deadline = time.time() + 15
         while time.time() < deadline:
             status = get("http://127.0.0.1:58081/api/status")[1]
@@ -237,7 +248,7 @@ def main():
         assert edge_status("/diagnostics/" + fresh["artifact_id"]) == 200
         assert get("http://127.0.0.1:58081/api/preflight")[1]["ready"]
         print("Local stack passed: Room, both gateway listeners and their redacted log, artifact, "
-              "real attack in " + target_env + ", UI rotation, evaluator, and a new " +
+              "real attack in " + target_env + ", key console roll and revoke, evaluator, and a new " +
               fresh["env"] + " " + fresh["template"] + " scenario in place")
         success = True
     finally:

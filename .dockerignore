@@ -7,3 +7,5 @@ playground
 README.md
 LEDGER.md
 uv.lock
+ui/node_modules
+ui/dist

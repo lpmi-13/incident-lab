@@ -15,7 +15,7 @@ from lab.auth import Handler as AuthHandler, Store as AuthStore, key_hash
 from lab.business import Handler as BusinessHandler, Store as BusinessStore
 from lab.controller import LEARNER, Controller, Handler as RoomHandler, call, make_scenario
 from lab.diagnostics import Handler as DiagnosticsHandler
-from lab import controller as controller_module, keys
+from lab import controller as controller_module
 from tests.helpers import database_url, gateway, reset_database, serve, env_schema_dsn
 
 
@@ -223,83 +223,159 @@ def test_baseline_grant_and_scheduled_rotation(tmp_path, monkeypatch):
     assert json.loads(controller.state_path.read_text())["maintenance"]["rotation_done"]
 
 
-@pytest.mark.parametrize("template,kind", [("support_export", "human"), ("worker_bundle", "service")])
-def test_room_containment_requires_evidence_and_protects_service_keys(tmp_path, monkeypatch, template, kind):
-    controller = object.__new__(Controller)
-    controller.state = make_scenario(b"u" * 32, template)
-    controller.state["phase"] = "incident"
-    controller.lock = threading.RLock()
-    controller.app_url = "http://business.invalid"
+def console_controller(tmp_path, template="support_export"):
+    controller = bare_controller(tmp_path, make_scenario(b"u" * 32, template))
     controller.auth_url = "http://auth.invalid"
-    controller.edge_url = "http://edge.invalid"
-    controller.edge_urls = {"prod": "http://edge.invalid", "test": "http://edge-test.invalid"}
     controller.admin_token = "private-test-token"
-    controller.state_path = tmp_path / "private.json"
-    credential_id = controller.state["target_ids"][0]
-    owner = controller.key(credential_id)["principal_id"]
-    replacement_id = "cred_" + "f" * 16
-    replacement_key = "nw_live_" + "R" * 32
-    row = {"credential_id": credential_id, "display_name": "Example Owner",
-           "kind": kind, "name": "on-call 2", "state": "active",
-           "scopes": ["catalog:read", "exports:write"], "key_hash": "0" * 64, "env": "prod"}
-    calls = []
+    return controller
 
-    def fake_call(_base, path, **kwargs):
-        calls.append((path, kwargs.get("method")))
+
+def fake_key_service(controller, rows, calls):
+    """A key service for console tests: rows by ID, rolls and revocations recorded in calls."""
+    def fake_call(base, path, **kwargs):
+        assert base == controller.auth_url and kwargs.get("token") == "private-test-token"
+        calls.append((kwargs.get("method", "GET"), path, kwargs.get("actor"), kwargs.get("data")))
         if kwargs.get("method") == "POST":
-            assert kwargs.get("actor") == LEARNER  # Room actions are the learner's own.
-        if path == "/v1/keys/" + credential_id:
+            assert kwargs.get("actor") == LEARNER  # Console actions are the learner's own.
+        if path == "/v1/keys":
+            return 200, {"keys": list(rows.values())}, {}
+        parts = path.split("/")
+        row = rows.get(parts[3])
+        if row is None:
+            return 404, {"error": "not_found"}, {}
+        if len(parts) == 4:
             return 200, row, {}
-        if path == "/v1/keys/" + replacement_id:
-            return 200, {"state": "active"}, {}
-        if path == "/v1/keys/" + credential_id + "/roll":
-            return 200, {"credential_id": replacement_id, "key": replacement_key}, {}
-        if path == "/v1/keys/" + credential_id + "/revoke":
+        if parts[4] == "events":
+            return 200, {"events": [{"event_id": "e1", "occurred_at": "2026-12-15 09:00:00.5+00:00",
+                                     "request_id": "r", "credential_id": row["credential_id"],
+                                     "principal_id": "p", "event": "scope_confirmed",
+                                     "actor_kind": "engineer", "actor_name": "Casey Chen",
+                                     "details": {"scope": "exports:write"}}]}, {}
+        if parts[4] == "roll":
+            return 200, {"credential_id": "cred_" + "f" * 16, "key": "nw_live_" + "R" * 32,
+                         "replaces_id": row["credential_id"],
+                         "old_expires_at": "2026-12-15 09:05:00+00:00"}, {}
+        if parts[4] == "revoke":
             row["state"] = "revoked"
             return 200, {"state": "revoked"}, {}
-        if path == "/v1/whoami":
-            if kwargs.get("secret") == replacement_key:
-                return 200, {"principal_id": owner}, {}
-            return (401 if row["state"] == "revoked" else 200), {"principal_id": owner}, {}
-        if path == "/v1/catalog" and kwargs.get("secret") == replacement_key:
-            return 200, {}, {}
         raise AssertionError(path)
+    return fake_call
 
-    monkeypatch.setattr("lab.controller.call", fake_call)
+
+def roster_row(credential, kind, **extra):
+    return {"credential_id": credential["credential_id"], "display_name": "Example Owner",
+            "kind": kind, "tenant_id": "t", "name": credential["name"], "env": credential["env"],
+            "key_hash": key_hash(credential["secret"]), "created_at": "2026-12-15 08:00:00+00:00",
+            "last_used_at": None, "expires_at": None, "state": "active", "replaces_id": None,
+            "revoked_at": None, "scopes": credential["scopes"], "principal_id": credential["principal_id"],
+            **extra}
+
+
+def test_console_status_shows_expiry_as_a_state():
+    now = datetime.now(timezone.utc)
+    row = {"state": "active", "expires_at": None}
+    assert controller_module.key_status(row) == "active"
+    row["expires_at"] = (now + timedelta(minutes=5)).isoformat()
+    assert controller_module.key_status(row) == "expiring"
+    row["expires_at"] = (now - timedelta(days=1)).isoformat()
+    assert controller_module.key_status(row) == "expired"  # Not "active", as the old list said.
+    row["state"] = "revoked"
+    assert controller_module.key_status(row) == "revoked"
+    assert controller_module.iso("2026-12-15 09:00:00.123456+00:00") == "2026-12-15T09:00:00.123Z"
+
+
+def test_console_lists_hashes_and_acts_as_the_learner(tmp_path, monkeypatch):
+    controller = console_controller(tmp_path)
+    target = controller.key(controller.state["target_ids"][0])
+    service_id = controller.state["bindings"]["prod"]["export"]
+    rows = {target["credential_id"]: roster_row(target, "human"),
+            service_id: roster_row(controller.key(service_id), "service")}
+    calls = []
+    monkeypatch.setattr("lab.controller.call", fake_key_service(controller, rows, calls))
+    (tmp_path / "ui" / "assets").mkdir(parents=True)
+    (tmp_path / "ui" / "index.html").write_text("<title>Key console</title>")
+    (tmp_path / "ui" / "assets" / "index-Ab12.js").write_text("console.log(1)")
     RoomHandler.controller = controller
+    RoomHandler.ui_dir = str(tmp_path / "ui")
     room, room_url = serve(RoomHandler)
     try:
-        path = "/api/credentials/" + credential_id
-        assert call(room_url, path)[0:2] == (409, {"error": "submit_evidence_first"})
-        assert not calls
-        controller.state["evidence_accepted"] = True
-        wrong = controller.state["credentials"][0]["credential_id"]
-        if wrong == credential_id:
-            wrong = controller.state["credentials"][1]["credential_id"]
-        assert call(room_url, "/api/credentials/" + wrong)[0] == 404
-        assert not calls
-        status, details, _ = call(room_url, path)
-        assert status == 200 and details["kind"] == kind
-        assert "key_hash" not in details and "private-test-token" not in json.dumps(details)
-        form_post = Request(room_url + path + "/rotate", data=b"", method="POST",
+        status, listing, _ = call(room_url, "/api/console/keys")
+        assert status == 200 and not listing["actions_enabled"]
+        assert listing["grace_choices"] == [0, 300, 900, 3600, None]
+        shown = {row["credential_id"]: row for row in listing["keys"]}
+        assert shown[target["credential_id"]]["key_hash"] == key_hash(target["secret"])
+        assert shown[target["credential_id"]]["status"] == "active"
+        assert shown[target["credential_id"]]["owner"] == "Example Owner"
+        assert shown[target["credential_id"]]["created_at"] == "2026-12-15T08:00:00.000Z"
+        # The console never shows a key, nor any of its characters.
+        assert all(c["secret"] not in json.dumps(listing) and c["secret"][-4:] not in json.dumps(listing)
+                   for c in (target, controller.key(service_id)))
+        status, detail, _ = call(room_url, "/api/console/keys/" + target["credential_id"])
+        assert status == 200 and detail["events"][0]["actor_name"] == "Casey Chen"
+        assert detail["events"][0]["occurred_at"] == "2026-12-15T09:00:00.500Z"
+        assert call(room_url, "/api/console/keys/cred_" + "0" * 16)[0] == 404
+
+        roll = "/api/console/keys/" + target["credential_id"] + "/roll"
+        # Before the incident nothing changes keys.
+        assert call(room_url, roll, method="POST", data={"grace_seconds": 300})[1] == \
+            {"error": "no_active_incident"}
+        controller.state["phase"] = "incident"
+        form_post = Request(room_url + roll, data=b"", method="POST",
                             headers={"Content-Type": "application/x-www-form-urlencoded"})
         with pytest.raises(HTTPError) as error:
             urlopen(form_post)
-        assert error.value.code == 415 and row["state"] == "active"
-        status, result, _ = call(room_url, path + "/rotate", method="POST")
-        if kind == "human":
-            assert status == 200 and result["state"] == "revoked"
-            assert result["replacement_id"] == replacement_id
-            assert result["replacement_secret"] == replacement_key
-            assert row["state"] == "revoked"
-            assert call(room_url, path + "/rotate", method="POST")[1] == result
-            assert sum(path.endswith("/roll") for path, _ in calls) == 1
-        else:
-            assert status == 409 and result["error"] == "service_requires_rotation"
-            assert row["state"] == "active"
-            assert all(not path.endswith("/revoke") for path, _ in calls)
+        assert error.value.code == 415
+        for grace in (45, "300", True, 300.0):
+            assert call(room_url, roll, method="POST", data={"grace_seconds": grace})[0] == 400
+        assert not any(method == "POST" for method, *_ in calls)
+        status, rolled, _ = call(room_url, roll, method="POST", data={"grace_seconds": 300})
+        assert status == 200 and rolled["key"] == "nw_live_" + "R" * 32
+        assert rolled["old_expires_at"] == "2026-12-15T09:05:00.000Z"
+        assert ("POST", "/v1/keys/" + target["credential_id"] + "/roll", LEARNER,
+                {"grace_seconds": 300}) in calls
+        # "Until revoked" sends no grace period: the old key stays active.
+        call(room_url, "/api/console/keys/" + service_id + "/roll", method="POST", data={"grace_seconds": None})
+        assert ("POST", "/v1/keys/" + service_id + "/roll", LEARNER, {}) in calls
+        assert [r["replacement_id"] for r in controller.state["learner_rolls"]] == ["cred_" + "f" * 16] * 2
+
+        revoke = "/api/console/keys/" + target["credential_id"] + "/revoke"
+        assert call(room_url, revoke, method="POST", data={})[0] == 200
+        assert call(room_url, revoke, method="POST", data={})[1] == {"error": "already_revoked"}
+
+        with urlopen(room_url + "/console/") as response:
+            assert "Key console" in response.read().decode()
+        with urlopen(room_url + "/assets/index-Ab12.js") as response:
+            assert response.headers["Content-Type"].startswith("application/javascript")
+        for path in ("/assets/../private.json", "/assets/%2e%2e/private.json", "/assets/missing.js"):
+            with pytest.raises(HTTPError) as error:
+                urlopen(room_url + path)
+            assert error.value.code == 404
     finally:
         room.shutdown()
+
+
+def test_a_rolled_human_key_moves_its_owner_to_the_replacement(tmp_path, monkeypatch):
+    controller = console_controller(tmp_path)
+    target = controller.key(controller.state["target_ids"][0])
+    controller.record_learner_roll(target["credential_id"],
+                                   {"credential_id": "cred_" + "e" * 16, "key": "nw_live_" + "E" * 32}, 300)
+    replacement = controller.key("cred_" + "e" * 16)
+    assert replacement["replaces_id"] == target["credential_id"]
+    assert replacement["principal_id"] == target["principal_id"] and replacement["env"] == target["env"]
+    used = []
+    controller.state["phase"] = "incident"
+    monkeypatch.setattr("lab.controller.call",
+                        lambda _base, path, **kwargs: used.append(kwargs.get("secret")) or (200, {}, {}))
+    for second in range(60):
+        monkeypatch.setattr(controller_module.time, "time", lambda s=second: 1_800_000_000 + s)
+        controller.background()
+    monkeypatch.undo()
+    assert replacement["secret"] in used and target["secret"] not in used
+    # A service key is not handed over: its client waits for its Secret.
+    service_id = controller.state["bindings"]["prod"]["export"]
+    controller.record_learner_roll(service_id, {"credential_id": "cred_" + "d" * 16,
+                                                "key": "nw_live_" + "D" * 32}, None)
+    assert not any(c["credential_id"] == "cred_" + "d" * 16 for c in controller.state["credentials"])
 
 
 @pytest.mark.parametrize("env", ["prod", "test"])
@@ -307,7 +383,7 @@ def test_room_containment_requires_evidence_and_protects_service_keys(tmp_path, 
     ("support_export", False), ("worker_bundle", False),
     ("worker_bundle", True), ("release_trace", False), ("release_trace", True),
 ])
-def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, capsys, template, two_key, env):
+def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, template, two_key, env):
     dsn = database_url()
     token = "test-admin-token"
     urls, servers = start_stack(dsn, tmp_path, token)
@@ -337,22 +413,19 @@ def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, capsys, templa
         leak = call(urls["edge"], "/diagnostics/" + controller.state["artifact_id"])[1]["content"]
         assert all(controller.key(cid)["secret"] in leak for cid in controller.state["target_ids"])
         assert not any(c["credential_id"] in leak for c in controller.state["credentials"])
-        admin_file = tmp_path / "admin-token"
-        admin_file.write_text(token)
-        monkeypatch.setenv("KEYS_ADMIN_TOKEN_FILE", str(admin_file))
-        monkeypatch.setenv("KEYS_API_URL", urls["auth"])
-        monkeypatch.setenv("KEYS_EDGE_URL", urls["edge"])
-        monkeypatch.setenv("KEYS_TEST_EDGE_URL", urls["edge_test"])
-        keys.main(["list"])
-        listing = capsys.readouterr().out
-        target_line = next(line for line in listing.splitlines() if key_hash(target["secret"]) in line)
-        assert target_line.startswith(target_id) and target["secret"] not in listing
-        assert target_line.split()[3] == env
-        keys.main(["show", target_id])
-        assert target_id in capsys.readouterr().out
-        keys.main(["history", target_id])
-        history_text = capsys.readouterr().out
-        assert "scope" in history_text and controller.state["engineer"] in history_text
+        RoomHandler.controller = controller
+        RoomHandler.ui_dir = str(tmp_path / "ui")
+        room, room_url = serve(RoomHandler)
+        servers.append(room)
+        listing = call(room_url, "/api/console/keys")[1]["keys"]
+        # The hash of the leaked key finds its record; the twin in the other environment differs.
+        matches = [row for row in listing if row["key_hash"] == key_hash(target["secret"])]
+        assert [row["credential_id"] for row in matches] == [target_id]
+        assert matches[0]["env"] == env and matches[0]["status"] == "active"
+        assert target["secret"] not in json.dumps(listing)
+        history = call(room_url, "/api/console/keys/" + target_id)[1]["events"]
+        assert any(event["event"].startswith("scope") and event["actor_name"] == controller.state["engineer"]
+                   for event in history)
         assert controller.state["evidence"]["action"]
         assert controller.state["evidence"]["leak"]
         assert controller.state["evidence"]["privilege"]
@@ -363,12 +436,11 @@ def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, capsys, templa
         for i, cid in enumerate(controller.state["target_ids"]):
             kind = next(p["kind"] for p in controller.state["principals"]
                         if p["principal_id"] == controller.key(cid)["principal_id"])
-            keys.main(["revoke", cid])
-            incomplete = controller.evaluate()
-            assert not incomplete["passed"]  # Disabling the exposed key alone is insufficient.
-            replacement_status, replacement, _ = call(
-                urls["auth"], f"/v1/keys/{cid}/roll", method="POST", token=token, actor=LEARNER, data={})
-            assert replacement_status == 200
+            status, replacement, _ = call(room_url, f"/api/console/keys/{cid}/roll", method="POST",
+                                          data={"grace_seconds": None})
+            assert status == 200 and replacement["key"].startswith(controller_module.ENV_PREFIX[env])
+            assert controller.evaluate()["passed"] is False  # The old key still works.
+            assert call(room_url, f"/api/console/keys/{cid}/revoke", method="POST", data={})[0] == 200
             assert controller.evaluate()["passed"] is False  # An unused replacement is insufficient.
             if kind == "service":
                 principal = next(p for p in controller.state["principals"]
@@ -377,9 +449,14 @@ def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, capsys, templa
                 assert call(edge_url, path, method="POST", secret=replacement["key"],
                             data={"tenant_id": principal["tenant_id"]})[0] == 200
             else:
+                # The owner moved to the replacement when it was rolled.
+                assert controller.key(replacement["credential_id"])["secret"] == replacement["key"]
                 assert call(edge_url, "/v1/catalog", secret=replacement["key"])[0] == 200
             if i < len(controller.state["target_ids"]) - 1:
                 assert controller.evaluate()["passed"] is False
+        events = call(urls["auth"], "/v1/keys/" + target_id + "/events", token=token)[1]["events"]
+        assert [e["actor_kind"] for e in events if e["event"] in ("key_rolled", "key_revoked")] == \
+            ["learner", "learner"]
         assert call(edge_url, "/v1/whoami", secret=target["secret"])[0] == 401
         privileged_path = "/v1/credits" if template == "release_trace" else "/v1/exports"
         assert call(edge_url, privileged_path, method="POST", secret=target["secret"],
@@ -394,16 +471,11 @@ def test_incident_real_replay_and_evidence(tmp_path, monkeypatch, capsys, templa
         assert controller.public_status()["debrief"]["seed"] == controller.state["seed"]
         assert controller.public_status()["debrief"]["env"] == env
         assert os.stat(tmp_path / "private.json").st_mode & 0o777 == 0o600
-        RoomHandler.controller = controller
-        room, room_url = serve(RoomHandler)
-        try:
-            with urlopen(room_url + "/") as response:
-                html = response.read().decode()
-            assert "Incident Lab" in html
-            assert target_id not in html
-            assert call(room_url, "/api/preflight")[1]["ready"]
-        finally:
-            room.shutdown()
+        with urlopen(room_url + "/") as response:
+            html = response.read().decode()
+        assert "Incident Lab" in html
+        assert target_id not in html
+        assert call(room_url, "/api/preflight")[1]["ready"]
         controller.stop.set()
         controller.thread.join(timeout=2)
     finally:

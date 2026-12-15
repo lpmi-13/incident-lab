@@ -22,6 +22,7 @@
       <p id="lead-message" class="lead-message">Preparing the investigation…</p>
       <p id="lead-instruction"></p>
       <a id="logs" class="button" href="/logs/" target="_blank" rel="noopener" hidden>Open flagged activity in logs ↗</a>
+      <a class="button" href="/console/" target="_blank" rel="noopener">Open the key console ↗</a>
       <p id="waiting" class="waiting" role="status">Preparing the log evidence…</p>
       <p id="health" class="small">Checking services…</p>
     </section>
@@ -30,8 +31,8 @@
       <h2 id="path-title">Follow the lead</h2>
       <ol>
         <li><strong>Compare the activity.</strong> The link opens a filtered log search. Look for a request that stands out among successful actions.</li>
-        <li><strong>Trace the request.</strong> Copy its <code>request_id</code> and search that value to find the gateway record, which shows a redacted key. Find where the full key leaked, hash it with <code>printf '%s' "$KEY" | sha256sum</code>, and match the hash in <code>sudo keys list</code>.</li>
-        <li><strong>Check and contain.</strong> Submit the event IDs below. Inspect the identified key in this Room, then rotate a human key here or an in-use service key in the edge terminal.</li>
+        <li><strong>Trace the request.</strong> Copy its <code>request_id</code> and search that value to find the gateway record, which shows a redacted key. Find where the full key leaked, hash it with <code>printf '%s' "$KEY" | sha256sum</code>, and search for the hash in the key console.</li>
+        <li><strong>Check and contain.</strong> Submit the event IDs below. In the key console, roll the exposed key with a grace period, move its client to the new key, then revoke the old key.</li>
       </ol>
       <p class="small">Search examples: <code>request_id:"VALUE"</code> or <code>key_hint:"VALUE"</code>. Routine privileged actions and rejected requests are present too.</p>
     </section>
@@ -52,36 +53,10 @@
       <p id="feedback" role="status"></p>
     </details>
 
-    <details class="card full" id="contain-panel" hidden>
-      <summary>Contain an identified credential <span>Inspect the exact key before acting</span></summary>
-      <p>Enter a credential ID from your accepted evidence. Check the owner, scopes, and state before rotating a human key.</p>
-      <form id="inspect-credential" class="contain-form">
-        <label>Credential ID<input id="contain-id" autocomplete="off" pattern="cred_[a-f0-9]{16}" required></label>
-        <button type="submit">Inspect credential</button>
-      </form>
-      <p id="contain-feedback" role="status"></p>
-      <div id="credential-detail" hidden>
-        <dl class="credential-facts">
-          <div><dt>ID</dt><dd id="detail-id"></dd></div>
-          <div><dt>Owner</dt><dd id="detail-owner"></dd></div>
-          <div><dt>Key</dt><dd id="detail-name"></dd></div>
-          <div><dt>Kind</dt><dd id="detail-kind"></dd></div>
-          <div><dt>Scopes</dt><dd id="detail-scopes"></dd></div>
-          <div><dt>State</dt><dd id="detail-state"></dd></div>
-        </dl>
-        <button id="rotate-credential" type="button" hidden>Rotate this human key</button>
-        <p id="service-guidance" class="small" hidden>Rotate this service key from the edge terminal with <code>sudo keys rotate ID</code>. The command updates its binding and verifies the replacement before disabling the old key.</p>
-      </div>
-      <div id="replacement-detail" hidden>
-        <p>Replacement credential <strong id="replacement-id"></strong> is active and the old key is disabled. Copy the new key value before leaving this page:</p>
-        <pre id="replacement-secret"></pre>
-      </div>
-    </details>
-
     <details class="card full">
-      <summary>Terminal and system reference <span>Service rotation, optional inspection, and hints</span></summary>
+      <summary>Terminal and system reference <span>Moving a service to a new key, and hints</span></summary>
       <div class="map"><span>Customers &amp; staff</span><span>edge-01<br>gateway</span><span>app-01 / app-02<br>auth · orders · catalog · billing · export</span><span>data-01<br>PostgreSQL</span></div>
-      <p>Use the edge terminal for an in-use service key: <code>sudo keys rotate ID</code> updates its Kubernetes binding, verifies the replacement, then revokes the old key. You can also inspect keys with <code>sudo keys list</code>, <code>sudo keys show ID</code>, and <code>sudo keys history ID</code>. Native <code>journalctl</code>, <code>kubectl logs</code>, and SQL are available for deeper investigation.</p>
+      <p>A service reads its key from its Kubernetes Secret. After rolling its key in the console, give the service the new key from the edge terminal: <code>kubectl -n prod patch secret export-key -p '{"stringData":{"api_key":"NEW_KEY"}}'</code>, then <code>kubectl -n prod rollout restart deployment/export</code> (use the right namespace and service). The console shows when the new key is in use. <code>kubectl logs</code> and <code>journalctl</code> are available for deeper investigation.</p>
       <p id="verification">Verification begins after the incident.</p>
       <button id="hint" class="secondary">Get a hint</button>
       <p id="hint-text" role="status"></p>
@@ -98,7 +73,7 @@
     <section class="card full" id="debrief" hidden>
       <h2>Debrief</h2>
       <pre id="debrief-body"></pre>
-      <p>Explain how the request, authenticated key, effective scope, leak artifact, and containment result fit together.</p>
+      <p>Explain how the request, authenticated key, effective scope, leak artifact, and remediation fit together.</p>
       <button type="button" data-new-scenario>Start a new scenario</button>
       <p class="small">A new scenario uses a fresh seed. Its incident, credentials, and logs replace this one's.</p>
     </section>

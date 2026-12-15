@@ -13,23 +13,7 @@ const request = async (path, method = 'GET', body) => {
 
 const ids = value => value.split(',').map(x => x.trim()).filter(Boolean);
 let hintTier = 0;
-let inspectedId = null;
 let phase = null;
-
-function showCredential(row) {
-  inspectedId = row.credential_id;
-  el('detail-id').textContent = row.credential_id;
-  el('detail-owner').textContent = row.display_name;
-  el('detail-name').textContent = row.name;
-  el('detail-kind').textContent = row.kind;
-  el('detail-scopes').textContent = row.scopes.join(', ');
-  el('detail-state').textContent = row.state;
-  el('credential-detail').hidden = false;
-  el('rotate-credential').hidden = row.kind !== 'human' || !['active', 'revoked'].includes(row.state);
-  el('rotate-credential').textContent = row.state === 'revoked'
-    ? 'Issue a replacement for this revoked human key' : 'Rotate this human key';
-  el('service-guidance').hidden = row.kind !== 'service';
-}
 
 async function refresh() {
   try {
@@ -54,15 +38,13 @@ async function refresh() {
     el('waiting').hidden = ready;
     el('notice').textContent = s.session_notice;
     el('evidence').querySelector('button').disabled = s.phase !== 'incident';
-    el('contain-panel').hidden = !s.evidence_accepted;
-    el('rotate-credential').disabled = s.phase !== 'incident';
     el('end').disabled = ['ready', 'ended', 'complete', 'provisioning'].includes(s.phase);
     el('verification').textContent = s.phase === 'complete'
-      ? 'Rotation verified. Exercise complete.'
+      ? 'Remediation verified. Exercise complete.'
       : s.verification?.passed
       ? s.evidence_accepted
-        ? 'Rotation verified. Waiting for the stable completion window.'
-        : 'Rotation verified. Submit evidence to finish the exercise.'
+        ? 'Remediation verified. Waiting for the stable completion window.'
+        : 'Remediation verified. Submit evidence to finish the exercise.'
       : s.verification?.facts?.join(' · ') || 'Verification begins after the incident.';
     el('debrief').hidden = !s.debrief;
     if (s.debrief) el('debrief-body').textContent = JSON.stringify(s.debrief, null, 2);
@@ -124,63 +106,9 @@ el('evidence').onsubmit = async event => {
     }
   });
   el('feedback').textContent = result.accepted
-    ? 'Evidence chain accepted. Inspect and contain the identified credential.'
+    ? 'Evidence chain accepted.'
     : 'Missing: ' + result.missing_categories.join(', ');
-  if (result.accepted) {
-    el('contain-panel').hidden = false;
-    el('contain-panel').open = true;
-    if (credentialIds.length === 1) el('contain-id').value = credentialIds[0];
-  }
   refresh();
-};
-
-el('contain-id').oninput = () => {
-  inspectedId = null;
-  el('credential-detail').hidden = true;
-  el('replacement-detail').hidden = true;
-  el('contain-feedback').textContent = '';
-};
-
-el('inspect-credential').onsubmit = async event => {
-  event.preventDefault();
-  const id = el('contain-id').value.trim();
-  try {
-    const result = await request('/api/credentials/' + encodeURIComponent(id));
-    if (result.error) {
-      el('credential-detail').hidden = true;
-      el('contain-feedback').textContent = result.error === 'credential_not_in_accepted_evidence'
-        ? 'This credential was not in the accepted evidence.'
-        : 'Credential inspection is unavailable. Try again.';
-      return;
-    }
-    el('contain-feedback').textContent = 'Check these details before containment.';
-    showCredential(result);
-  } catch {
-    el('contain-feedback').textContent = 'Credential inspection is unavailable. Try again.';
-  }
-};
-
-el('rotate-credential').onclick = async () => {
-  if (!inspectedId || inspectedId !== el('contain-id').value.trim()) return;
-  if (!confirm('Rotate human credential ' + inspectedId + '? The old key will be disabled after the replacement works.')) return;
-  try {
-    const result = await request('/api/credentials/' + encodeURIComponent(inspectedId) + '/rotate', 'POST');
-    if (result.error) {
-      el('contain-feedback').textContent = result.error === 'service_requires_rotation'
-        ? 'This service key needs rotation in the edge terminal.'
-        : 'Rotation did not complete. Inspect the key again or try later.';
-      return;
-    }
-    el('detail-state').textContent = result.state;
-    el('rotate-credential').hidden = true;
-    el('replacement-id').textContent = result.replacement_id;
-    el('replacement-secret').textContent = result.replacement_secret;
-    el('replacement-detail').hidden = false;
-    el('contain-feedback').textContent = 'Rotation completed. Verification is running.';
-    refresh();
-  } catch {
-    el('contain-feedback').textContent = 'Rotation status is unknown. Inspect the key before retrying.';
-  }
 };
 
 preflight();

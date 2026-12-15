@@ -11,16 +11,14 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && rm -rf /var/lib/apt/lists/*
 ADD --checksum=sha256:c04487523e7aa7d1493f7808174c899db93d7a9cf57531420cd76b9bd415f8f4 \
     --chmod=755 https://dl.k8s.io/release/v1.37.2/bin/linux/amd64/kubectl /usr/local/bin/kubectl
-COPY lab/__init__.py lab/keys.py lab/diagnostics.py lab/log_forwarder.py /opt/incident-lab/lab/
+COPY lab/__init__.py lab/diagnostics.py lab/log_forwarder.py /opt/incident-lab/lab/
 COPY rootfs/edge/ /
 COPY .build/edge.env /etc/incident-lab/edge.env
-COPY .build/admin-token /etc/incident-lab/admin-token
 COPY .build/kubeconfig.json /etc/incident-lab/kubeconfig
-RUN set -eu; chmod 0600 /etc/incident-lab/edge.env /etc/incident-lab/admin-token /etc/incident-lab/kubeconfig; \
+RUN set -eu; chmod 0600 /etc/incident-lab/edge.env /etc/incident-lab/kubeconfig; \
     install -d -m 0755 /var/log/incident-lab /var/lib/incident-lab; \
     install -D -m 0600 /etc/incident-lab/kubeconfig /root/.kube/config; \
     install -D -m 0600 -o laborant -g laborant /etc/incident-lab/kubeconfig /home/laborant/.kube/config; \
-    chmod 0755 /usr/local/bin/keys; \
     rm -f /etc/nginx/sites-enabled/default; \
     ln -s /etc/nginx/sites-available/incident-lab /etc/nginx/sites-enabled/incident-lab; \
     systemctl enable nginx incident-diagnostics incident-log-forwarder
@@ -81,6 +79,14 @@ RUN set -eu; \
 USER laborant
 ENV HOME=/home/laborant
 
+# The Room and key console: a static browser app built here and served by the controller.
+FROM node:22-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS ui
+WORKDIR /ui
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY ui/ ./
+RUN npm run build
+
 FROM base AS ops
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx \
     && rm -rf /var/lib/apt/lists/*
@@ -91,6 +97,7 @@ ADD --checksum=sha256:c04487523e7aa7d1493f7808174c899db93d7a9cf57531420cd76b9bd4
 RUN tar -xzf /tmp/victoria-logs.tar.gz -C /usr/local/bin && chmod 0755 /usr/local/bin/victoria-logs-prod \
     && rm /tmp/victoria-logs.tar.gz
 COPY lab /opt/incident-lab/lab
+COPY --from=ui /ui/dist /opt/incident-lab/ui
 COPY rootfs/ops/ /
 # Baseline workloads, reapplied when the learner starts a new scenario. Neither file holds secrets.
 COPY k8s/20-platform.yaml .build/client-deployments.json /opt/incident-lab/manifests/

@@ -4,7 +4,7 @@ A closed-world incident response lab for a five-VM iximiuz Labs `flexbox` playgr
 
 ## Local checks
 
-`make check` compiles the Python runtime and checks browser JavaScript. Integration tests require a disposable PostgreSQL 18 database:
+`make check` compiles the Python runtime, checks the old Room's JavaScript, and type-checks and tests the browser app in `ui/` (run `npm --prefix ui ci` once first). `make ui` builds the app into `ui/dist` for a local controller (`UI_DIR=ui/dist`); the ops image builds its own copy. Integration tests require a disposable PostgreSQL 18 database:
 
 ```bash
 TEST_DATABASE_URL=postgresql://postgres:labtest@127.0.0.1:55432/labtest .venv/bin/pytest -q
@@ -12,15 +12,7 @@ TEST_DATABASE_URL=postgresql://postgres:labtest@127.0.0.1:55432/labtest .venv/bi
 
 After `make images`, run `.venv/bin/python e2e/local_stack.py` (add `--env test` to put the first incident in the test environment) for a disposable local end-to-end smoke through the baked Nginx gateway's two listeners and the Room proxy. It completes one scenario, checks the gateway's redacted access log, starts a new scenario in place, and checks that the old keys and artifact are gone. It uses a temporary Docker network and stops its containers on exit.
 
-For a published end-to-end check, start a fresh run of the owner-only playground, then run the learner-visible probe from `edge-01`:
-
-```bash
-rtk labctl playground start --as-free-tier-user --safety-disclaimer-consent --quiet incident-lab-2a99a5d5
-rtk labctl cp -m edge-01 tools/live_interim_probe.py RUN_ID:/tmp/live_interim_probe.py
-rtk labctl ssh -m edge-01 -u root RUN_ID -- python3 /tmp/live_interim_probe.py --static
-```
-
-Replace `RUN_ID` with the ID printed by the first command. `tools/live_interim_probe.py` matches the published lab (v7) and its interim learner path; redesign phase 6 replaces it. With `--static` it first checks that the gateway and index never hold a full key, that gateway lines carry `env`, `key_hint` and `auth_result`, that business audit events carry no key IDs, and that client Secrets hold only `api_key` and `tenant_id`. It then follows the attacker's gateway lines to the business event, hashes the keys in the leaked artifact (and any release trace) to find their records in `keys list`, and submits the evidence. Human keys are rotated through the Room API and service keys with `keys rotate`; the probe then waits for completion. It works on any of the three templates. It does not inspect private controller state or print raw key values. It does not exercise browser interaction or a long open-terminal session. `tools/live_e2e.py` matches only the retired v5 lab.
+For a published check, start a fresh run of the owner-only playground (`rtk labctl playground start --as-free-tier-user --safety-disclaimer-consent --quiet incident-lab-2a99a5d5`). The learner-path probe for the key console arrives with redesign phase 4; `tools/live_interim_probe.py`, which drove the removed `keys` CLI, is gone.
 
 To check in-place replay on the same run, copy `tools/live_new_scenario_probe.py` to `edge-01` and run it as root. It starts a new scenario through the Room API and waits for the next incident. It then checks that the previous scenario's indexed events, credentials, bindings and release-trace Jobs are gone and that services are healthy.
 
@@ -45,7 +37,7 @@ The cluster has two environments, each a namespace: `prod` and `test`. Each has 
 
 ## Learner path
 
-Open the Room tab and keep the edge terminal open for the platform session. The incident starts automatically after service checks. In the Room and log browser, compare successful actions and follow a request ID to the gateway record, which shows only a redacted key. Find where the full key leaked, hash it, and match the hash in `sudo keys list` to get the exact key ID; `sudo keys history ID` shows its privilege changes. Then submit the key and event IDs. (Interim: redesign phases 3–5 replace the `keys` CLI, the evidence form and this Room.) Once the evidence is accepted, inspect the credential in the Room and rotate a human key there; save the replacement value shown by the Room. An in-use service key requires `sudo keys rotate ID` in the edge terminal; that command updates its Kubernetes binding and verifies the replacement before revoking the old key. The edge terminal also offers optional `sudo keys list`, `show`, and `history` commands for deeper inspection. The app and data machines remain part of the system but have no learner terminal tabs.
+Open the Room tab and keep the edge terminal open for the platform session. The incident starts automatically after service checks. In the Room and log browser, compare successful actions and follow a request ID to the gateway record, which shows only a redacted key. Find where the full key leaked, hash it (`printf '%s' "$KEY" | sha256sum`), and search for the hash in the key console (`/console`, linked from the Room). The console lists keys per environment with their status, last use and audit trail. Roll the exposed key there with a grace period; the new key is shown once. A person's key moves to its owner at once. For a service, patch its Secret in the edge terminal (`kubectl -n ENV patch secret NAME -p '{"stringData":{"api_key":"…"}}'`) and restart its Deployment. When the console shows the new key in use, revoke the old one. (Interim until redesign phase 4: the Room still asks for the key and event IDs in its evidence form.) The app and data machines remain part of the system but have no learner terminal tabs.
 
 The room reveals the seed and answer chain only after success or explicit exercise end. The [ledger](LEDGER.md) records completed work and remaining validation.
 

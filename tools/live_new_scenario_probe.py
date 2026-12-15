@@ -2,14 +2,13 @@
 """Start a new scenario in a published run and check that it replaced the old one in place.
 
 Copy this to edge-01 and run it as root. It presses the Room's new-scenario control, waits
-for the next incident, then checks the log index, credential roster, Kubernetes bindings and
+for the next incident, then checks the log index, the key console's roster, Kubernetes bindings and
 release-trace Jobs from the learner side. It prints IDs and timings, never key values.
 """
 
 import base64
 import hashlib
 import json
-import re
 import subprocess
 import time
 from urllib.parse import urlencode
@@ -51,8 +50,9 @@ def bound_credentials():
     return found  # SHA-256 of each bound key; the key values are never kept or printed.
 
 
-def roster_ids():
-    return {line.split()[0] for line in run("keys", "list").splitlines() if line.strip()}
+def roster():
+    # The key console's view: IDs and hashes, never key values.
+    return {row["credential_id"]: row["key_hash"] for row in room("/api/console/keys")["keys"]}
 
 
 def wait_for(predicate, timeout, description):
@@ -70,7 +70,7 @@ def main():
     assert before["phase"] != "provisioning", "a new scenario is already being prepared"
     old_events = logs("_time:2h event_id:*", limit=5)
     assert old_events, "the current scenario has no indexed events to compare against"
-    old_roster, old_bindings = roster_ids(), bound_credentials()
+    old_roster, old_bindings = set(roster()), bound_credentials()
 
     started = time.monotonic()
     queued = room("/api/scenarios", {})
@@ -83,13 +83,14 @@ def main():
 
     assert all(not logs('event_id:"' + event["event_id"] + '"') for event in old_events), \
         "events from the previous scenario are still indexed"
-    new_roster = roster_ids()
+    current = roster()
+    new_roster = set(current)
     assert new_roster and not new_roster & old_roster, "credentials from the previous scenario remain"
     new_bindings = bound_credentials()
     assert all(new_bindings[name] != old_bindings[name] for name in new_bindings), \
         "a service binding still holds the previous scenario's key"
-    hashes = set(re.findall(r"\b[0-9a-f]{64}\b", run("keys", "list")))
-    assert set(new_bindings.values()) <= hashes, "a service binding's key hash is not in the roster"
+    assert set(new_bindings.values()) <= set(current.values()), \
+        "a service binding's key hash is not in the roster"
     jobs = [job for env in ENVS for job in
             json.loads(run("kubectl", "-n", env, "get", "jobs", "-l", LABEL, "-o", "json"))["items"]]
     assert len(jobs) <= 1, "release-trace Jobs from the previous scenario remain"
