@@ -5,9 +5,9 @@ This file is the local handoff record. Update it immediately after each discrete
 ## Current state (2026-12-15)
 
 - The implementation is in this repository. The owner-only iximiuz playground is `incident-lab-2a99a5d5` at `https://labs.iximiuz.com/playgrounds/incident-lab-2a99a5d5`. Its manifest uses five neutral-name digest-pinned GHCR rootfs packages and the default Support export scenario. The superseded playground and all five superseded packages have been removed.
-- Authored live runs completed Support export one-key, Worker bundle one-key and two-key, and Release trace two-key. Live rotation, interruption, deleted-key repair, two-key failure after one containment, recovery from paused ingestion, and baseline maintenance were observed. The latest full PostgreSQL-backed suite passed on 2026-12-14 (`53 passed`, after redesign phase 1).
+- Authored live runs completed Support export one-key, Worker bundle one-key and two-key, and Release trace two-key. Live rotation, interruption, deleted-key repair, two-key failure after one containment, recovery from paused ingestion, and baseline maintenance were observed. The latest full PostgreSQL-backed suite passed on 2026-12-15 (`108 passed`, after redesign phase 6).
 - The user clarified on 2026-12-05 that the remaining acceptance check is an automated start-to-remediation run, not an independent blind learner study. A fresh run of the current published playground passed that check with indexed-log discovery and exact-key remediation. The separate 35–45-minute open-browser-terminal behavior has not been measured. Room containment, tab changes and the in-place new-scenario control were published by the user as v4 on 2026-12-14; the new-scenario probe passed live on that version (see the live validation history). The user then published v5 on 2026-12-14 with the SIGTERM handlers, and `playground/manifest.yaml` pins v5. A live run of v5 passed the new-scenario probe, prompt pod shutdown and a headless-browser check of the new-scenario button (see the live validation history). On 2026-12-14 the user published redesign phase 1 as v6, which could not start a run: the controller waited for scope-grant events that the key service never ships to the index. The user published the fix as v7 on 2026-12-15. Only the ops image changed, and the local manifest and remote playground pin the same `rootfs:v7` digests. **v7 passed its live check on 2026-12-15** (see the live validation history): boot, gateway, index, bindings, the hash path, all three templates (including the first service-key rotation against a real Secret), three in-place resets, and memory. Generated secrets and evidence submissions are under ignored `.build/`.
-- The next major work is the redesign agreed with the user on 2026-12-14 (see **Redesign plan** below). Phase 1 (key service, gateway, actor attribution) is built and passes local and live checks as v7. Phases 2 (test environment, `c03be46`), 3 (key console, `18b5e61`), 4 (evaluator, `ca96522`) and 5 (Room) are built and pass local checks; none is published yet. The user asked on 2026-12-15 to complete further phases before the next publish and a fuller live test, with one commit per phase on branch `auth-redesign`. Phase 6 waits on the open scenario questions.
+- The next major work is the redesign agreed with the user on 2026-12-14 (see **Redesign plan** below). Phase 1 (key service, gateway, actor attribution) is built and passes local and live checks as v7. Phases 2 (test environment, `c03be46`), 3 (key console, `18b5e61`), 4 (evaluator, `ca96522`), 5 (Room, `0211a56`, with the report avenues in `d7f8112`) and 6 (three remediation paths, `2466390`) are built and pass local checks, one commit per phase on branch `auth-redesign`. **The user published all six as v8 on 2026-12-15**; the local manifest and the remote playground pin the same `rootfs:v8` digests (see the live validation history). v8 could not start a run: Forgejo failed under systemd before its setup ran (`200/CHDIR`), so the Room answered 502. **The user published the fix as v9 on 2026-12-15** (only the ops image changed), and **v9 passed its live check the same day** (see the live validation history): boot, all three remediation paths, both environments, wrong-key, outages in production, test and on the pipeline, resets, the Room, the console and the CI in a browser through a port-forward. Not yet checked: the CI through the iximiuz Room tab itself, which needs the owner's signed-in browser. The Forgejo fix (`04b71e0`), the probe fixes (`5e02a29`), `publish.sh` (`1ecab5a`) and the v9 pins are committed on `auth-redesign`.
 
 ## Completed
 
@@ -151,7 +151,7 @@ This file is the local handoff record. Update it immediately after each discrete
     - Every valid key hint's prefix matched its listener, and test diagnostics returned 404.
     - The Room replacement worked only at its own listener.
     - Each run's new scenario landed in the other environment (Worker bundle in prod, Release trace in test).
-- **Not checked:** k3s. That covers the three namespaces, the test NodePort, the 8080 route from test pods to edge-01, the second database on data-01, `env` as a stream field, reset time with eleven Deployments, and free-tier memory. These need a publish.
+- **Not checked:** k3s. That covers the three namespaces, the test NodePort, the 8080 route from test pods to edge-01, the second database on data-01, `env` as a stream field, reset time with eleven Deployments, and free-tier memory. These need a publish (v8, published 2026-12-15; live check pending).
 
 ### 2026-12-15 — Redesign phase 3: key console (local)
 
@@ -260,6 +260,26 @@ This file is the local handoff record. Update it immediately after each discrete
   - Forgejo stopped at start trying to write `JWT_SECRET` into the read-only `app.ini`, so setup now generates it.
   - `render_manifest.py --two-key` now accepts only the worker bundle.
 - **Not checked:** anything live. That covers Forgejo and the runner under systemd on the real VMs, the daemon under real systemd and the forwarder, the CI through the iximiuz tab proxy (`/ci/` links, the cookie, the CSRF check on the secret form, the new-tab link), ops-01's memory with Forgejo next to VictoriaLogs, and `tools/live_console_probe.py`'s daemon and pipeline paths.
+
+### 2026-12-15 — Forgejo working-directory fix (local)
+
+- **Bug (found live on v8, see the live validation history):** `forgejo.service` sets `WorkingDirectory=/var/lib/forgejo`, but the image has no such directory (`useradd --no-create-home`); only `forgejo-setup` creates it. systemd enters the working directory before every Exec line, `ExecStartPre=+` included, so the setup never ran: `status=200/CHDIR`, restarted every 3 s. Local checks missed it because `e2e/local_stack.py` runs `forgejo-setup` and `forgejo web` from a shell, not under systemd.
+- **Effect:** the controller provisions the first scenario before it serves the Room and exits on failure (`lab/controller.py:341`). Its CI step (`bind_pipeline`) could not reach Forgejo, so the controller restarted forever and the Room's nginx answered 502 at `/` and `/ci/`.
+- **Fix:** `StateDirectory=forgejo` and `StateDirectoryMode=0750` in `rootfs/ops/etc/systemd/system/forgejo.service`, so systemd creates the directory, owned by `forgejo`, before any Exec line.
+- **Test:** `tests/test_workloads.py::test_every_working_directory_exists_before_its_unit_starts` checks every unit in `rootfs/*/etc/systemd/system`: a `WorkingDirectory=` must come from the unit's `StateDirectory=` or the Dockerfile's `useradd --home-dir … --create-home`. It fails without the fix. `forgejo-runner` (home created by `useradd`) is the only other unit with a working directory.
+- **Check:**
+  - `make check` passed (tsc, vitest 19); `tests/test_workloads.py` passed (19). The full PostgreSQL-backed suite was not rerun: only a unit file and a static test changed.
+  - The v8 ops image booted under systemd in a local privileged container reproduced the live failure (`ExecStartPre … status=200/CHDIR`, no `/var/lib/forgejo`).
+  - With a `StateDirectory` drop-in in that container, `forgejo-setup` exited 0, Forgejo ran as `forgejo` at 185 MiB RSS and answered on :3000 and through nginx at `/ci/` (15.0.13). The controller's own `lab.ci.Forgejo` calls worked against it: `healthy()`, `reset` (repository, both secrets, collaborator), both dispatches queued runs, and a second `reset` cleared them. Through nginx the browser was `oncall`.
+  - The rebuilt ops image (`:dev`, no drop-in) booted under systemd with `forgejo`, `nginx` and `victoria-logs` active, setup exit 0, `/var/lib/forgejo` `forgejo:forgejo 0750`, and `/ci/` 200. Its controller stops at `app-01` name resolution, as expected without the cluster.
+  - Both local containers were stopped.
+- Published by the user as v9 and checked live on 2026-12-15 (see the live validation history). Committed as `04b71e0`.
+
+### 2026-12-15 — Console probe fixes (found on the v9 live run)
+
+- **Run logs:** Forgejo 15 has no `…/actions/runs/N/jobs/0/logs` route (404); logs are per attempt, `…/jobs/0/attempt/A/logs`, and the job page redirects to the latest attempt. `static_checks` now fetches each log through new `run_log()`, which follows that redirect, as `lab/ci.py` `latest_attempt()` already did.
+- **Leak run number:** VictoriaLogs returns every field as a string, so the leak event's `run` was `"3"`, and `rerun_pipeline()` compared it with the API's integer `index_in_repo`. The probe treated the colleague's debug run as an ordinary run and re-ran it. The controller noticed (`rerun_printed_key: true` in the debrief) and the run still resolved, as designed. `investigate()` now converts `run` to an integer.
+- **Check:** `python3 -m py_compile`, `make check`, and the fixed probe's live runs (scenario 12 re-ran setup run 1, `rerun_printed_key: false`; see the v9 entry).
 
 ## Live validation history
 
@@ -521,7 +541,88 @@ Read-only preparation: `gh auth status` confirms the active GitHub account is `l
 - **`BrokenPipeError` diagnosed:** one traceback, at 09:50:54 during boot, from `/healthz` on the app-01 `auth-api` pod. The handler opens a new PostgreSQL connection per call; the kubelet's readiness and liveness probes use the default 1-second timeout, so a slow probe at boot hangs up before the reply. There were no restarts. When checked, the other boot pod had already been replaced, and the two pods from the first reset had no tracebacks. Optional fix: set the probes' `timeoutSeconds` to 3, or swallow `BrokenPipeError` in `lab/service.py` `respond`.
 - **Not checked:** the Room in a browser (unchanged since v5) and a long open-terminal session. The free-tier run expires on its own.
 
-## Redesign plan (agreed with the user on 2026-12-14; phase 1 done)
+### 2026-12-15 — v8 published (redesign phases 2–6)
+
+- The user ran `bash playground/publish.sh`, which built and pushed the five images as `v8`.
+- **First attempt failed partway.** `edge-rootfs:v8` pushed, then GHCR answered `unknown blob` on `app-server-rootfs:v8`, and the script stopped before pinning anything. A read of GHCR confirmed that only `edge-rootfs:v8` existed, and that the manifest and the remote playground still pinned v7. Reports describe this error as an intermittent registry-side upload failure, and the same-sized app-server image had pushed cleanly as v7.
+- **Second attempt succeeded.** The user reran the script, which pushed all five, pinned their digests in `playground/manifest.yaml` and updated the remote playground.
+
+  | Image | v8 digest (prefix) |
+  |---|---|
+  | edge | `sha256:cdb31e6dfd06` |
+  | app-server | `sha256:f7a8b614555e` |
+  | app-agent | `sha256:30283af5ebea` |
+  | data | `sha256:6acc584d46a2` |
+  | ops | `sha256:4bf88083c722` |
+
+- **`publish.sh` change:** it held back docker's output until a push succeeded, so a failed push showed only docker's one-line error. It now shows `docker push` output as it goes (kept in a temporary file to read the digest from). On failure it says that nothing was pinned, the playground is unchanged, and a rerun retries the same tag. Tested with a stand-in for `docker`, failing on app-server and succeeding on all five. Not yet exercised by a real push.
+- **Check:**
+  - `tools/check_public_rootfs.py playground/manifest.yaml`: anonymous digest pull OK for all five roles.
+  - `labctl playground manifest incident-lab-2a99a5d5` pins the same five digests as the local manifest.
+  - The local `v8` images have the same image IDs as the `dev` images that passed phase 6's checks (108 tests, `make check`, four local-stack runs), and their registry digests match the manifest.
+- **Not checked:** no run of v8 had been started at publication; its live check follows.
+
+### 2026-12-15 — v8 live check (partial): boot blocked by Forgejo
+
+- Fresh free-tier run `6b215c2fa262bea85e2d4402`, started 15:26:38 UTC. `labctl playground start` timed out after 10 minutes: `wait_for_room` saw only `502` from the Room. The run stays up until its 60-minute expiry (free-tier runs cannot be stopped).
+- **Boot failed.** The Room's nginx answered 502 at `/`, `/api/status` and `/ci/`. Forgejo never listened on ops-01:3000: the runner on edge-01 was refused 111 times (`dial tcp 172.16.0.13:3000: connection refused`). The cause, reproduced locally, is `200/CHDIR` before `forgejo-setup`; without Forgejo the controller's first provisioning exits and restarts forever. ops-01 has no SSH, so it cannot be patched live. Fixed locally the same day (see Completed).
+- **Passed before the controller stopped.** Each controller attempt bootstrapped the key service and business APIs and bound the Secrets and the daemon's files before failing on the CI step, so the rest of the platform ran:
+  - **Pods:** `auth-api` ×2 in `platform` (app-01, app-02); `prod` `platform-api` ×2 plus four clients; `test` `platform-api` ×1 plus four clients. All `Running` with 0 restarts.
+  - **Gateway:** both listeners carried traffic (about 1,200 `VALID` lines each). Every `VALID` line on prod had an `nw_live_` hint and every one on test an `nw_test_` hint (0 mismatches). The raw `access.log` held no full key. About 190 `NOT_FOUND` lines with unrecognized hints fell between 15:28:08 and 15:29:29, before the clients picked up their bound Secrets (written 15:28:09); none after.
+  - **Index:** `env` is a stream field. `client`, `gateway-access`, `platform-audit` and `service` each split into `prod` and `test`; `stream:platform-audit env:test` events exist; the key service's lines carry `env:shared`.
+  - **Daemon:** `partner-sync@prod` and `@test` were active, logging `catalog synced`, and their JSON lines were indexed (`stream:client`, host edge-01).
+  - **Memory** (`free -m` used / total MiB, v7 in brackets): edge-01 260/973 (264), app-01 782/1979 (822), app-02 580/1475 (488), data-01 250/973 (231). `kubectl top`: `auth-api` 26–27 Mi, `platform-api` 26 Mi, clients 11 Mi; the test namespace's five pods add about 70 Mi. The runner was not running jobs, and ops-01 (Forgejo) is unmeasured.
+- **Not checked** (all need the controller): `WRONG_ENVIRONMENT` noise (the controller sends it), the console, the evaluator, the three reports, all three remediation paths, failure outcomes, the CI through the tab proxy, resets, and `tools/live_*` probes. All but the tab proxy were checked on v9 (next entry).
+
+### 2026-12-15 — v9 live check: redesign phases 2–6 passed
+
+- The user published the Forgejo fix as v9. Only the ops digest changed (`sha256:19bf39be01ca`); the published image has `StateDirectory=forgejo`. The local manifest and the remote playground pin the same digests.
+- **Two free-tier runs.** Both were destroyed about 20 minutes after creation: SSH sessions do not count as activity, only an open browser terminal does.
+  - Run A `6b21615ca262bea85e301151` covered scenarios 1–13. It was destroyed during scenario 13.
+  - Run B `6b216665a262bea85e31b863` covered the pipeline outage, the ticket and email reports in a browser, the CI pages and memory.
+- **Boot passed.** `labctl playground start` returned in 2 min 45 s (A) and 2 min 9 s (B).
+  - Scenario 1 (prod Support export, ticket) had `logs_ready` with all seven preflight checks green, `ci` included.
+  - On edge-01, `forgejo-runner`, `partner-sync@prod`, `partner-sync@test`, diagnostics, the forwarder and nginx were active. The runner restarted once while Forgejo was still starting.
+  - Both setup runs succeeded, dispatched as the engineer.
+  - The phase stayed `ready` for about a minute on `service_bindings`. The first provisioning rewrites the client Secrets without a restart (`bind_services(restart=False)`), and the clients pick the new keys up when the kubelet syncs the mounted volume (Secret written 15:50:02, ready 15:51:33). Until then they send the build-time placeholder keys and log 401s (`NOT_FOUND`, unrecognized hint). This happens only in scenario 1; resets restart the clients.
+- **Static checks** (`tools/live_console_probe.py --static`) passed:
+  - No full key in the index, the raw `access.log`, the daemon's journal or output, or any pipeline run's log.
+  - Client Secrets hold exactly `api_key` and `tenant_id`. Both daemon files are `600 root`.
+  - Auth results were `VALID`, `NOT_FOUND` and `WRONG_ENVIRONMENT` across both environments. Client streams came from all four services plus `partner-sync`.
+  - The CI signs the browser in as `oncall`, and the Room's `ci_url` is `/ci/platform/billing-jobs`.
+- **Scenarios.** Every reset passed `tools/live_new_scenario_probe.py`: 52 credentials, every binding's hash changed and found in the roster, no previous events or pipeline runs left, and preflight ready. Each artifact's decoy showed as `expired` in the console.
+
+  | # | Template, env | Report | Mode | Result | Reset: provisioned / incident ready (s) |
+  |---|---|---|---|---|---|
+  | A1 | Support export, prod | ticket | resolve (daemon file, restart) | resolved in 32.2 s, no disruption | boot |
+  | A2 | Support export, prod | ticket | resolve (daemon) | resolved in 30.2 s | 14.0 / 19.4 |
+  | A3 | Release trace, prod | email | resolve (CI secret, re-run) | resolved; the probe re-ran the debug run by mistake (fixed; see Completed), and the debrief warned `rerun_printed_key: true` | — |
+  | A4 | Support export, prod | ticket | resolve (daemon) | resolved in 32.2 s | 14.0 / 18.9 |
+  | A5 | Worker bundle ×2 keys, **test** | chat | resolve (patch Secret, rollout) | resolved in 31.7 s, no disruption | 14.0 / 19.4 |
+  | A6 | Worker bundle ×2, prod | chat | wrong-key (twin in test revoked) | `failed: wrong_key` after 4.0 s, naming the twin | 16.0 / 20.9 |
+  | A7 | Worker bundle, test | chat | outage (roll, no grace, client not moved) | `failed: outage` after 64.1 s, export service 62 s | 14.0 / 18.9 |
+  | A8 | Worker bundle, prod | chat | outage | `failed: outage` after 8.0 s, invoice service 5 s | 14.0 / 21.9 |
+  | A9 | Worker bundle ×2, prod | chat | resolve | resolved in 35.6 s | 16.0 / 21.9 |
+  | A10 | Worker bundle, prod | chat | resolve | resolved in 30.9 s | 20.0 / 29.4 |
+  | A11 | Support export, prod | — | (skipped) | — | passed |
+  | A12 | Release trace, prod | email | resolve (fixed probe) | resolved in 72.2 s; re-ran setup run 1, `rerun_printed_key: false`, no disruption | passed |
+  | A13 | Release trace, test | — | outage | run destroyed mid-check | passed |
+  | B3 | Release trace, **test** | email | outage | `failed: outage` after 234.3 s: two rejected runs (6, 8), one allowed in test | passed |
+
+  - This was the first live run of the console, the new evaluator, the outage watch on real client lines, the pipeline's rejected-run count, and all three remediation paths.
+  - Six Worker bundle draws in a row (A5–A10) prompted a check of the draw. In 30,000 simulated seeds, `choose_variant` and `choose_env` came out uniform (a third per template, test 33.5%), so the streak was chance.
+- **Browser** (headless Chromium through `labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`). None of these pages logged errors or failed requests.
+  - **Reports:** the ticket (B1), the `#data-platform` message (A6) and the email (B3) each rendered in their own form.
+  - **Debriefs:** A6's failed debrief named the twin ("invoice primary" in test) and listed the exposed keys, the change, the evidence and the seed. A9's resolved debrief read "Resolved in 40 seconds".
+  - **Rail:** after A6, "Services and pipeline" showed red. That is accurate: the twin was the test invoice client's bound key. The debrief's disruption covers only the time until the run ended.
+  - **Links:** the logs link, the key console and the CI open in new tabs. The console listed 27–29 rows.
+  - **CI through the Room's origin:** the actions page was signed in as `oncall`. All 80 links stayed under `/ci/` (only two forgejo.org footer links are absolute). The run page's redirect stayed under `/ci/`, and the secrets page had both edit forms. The probe's secret edits (form POST through nginx) worked in A3 and A12. Forgejo's pages keep a connection open, so a browser check must wait for `load`, not `networkidle`.
+- **Memory** (B, after three resets; used / total MiB, with v7 and v8 in brackets): edge-01 288/973 (264, 260), app-01 838/1979 (822, 782), app-02 589/1475 (488, 580), data-01 231/973 (231, 250). The runner used 23 MiB RSS. ops-01 cannot be read, but `CI server` and `Log indexing` stayed green across all 14 resets, and VictoriaLogs answered throughout.
+- **Not checked:**
+  - The iximiuz Room tab itself: the CI link from the tab, redirects and the same-site check on the secret form under the proxied origin. This needs the owner's signed-in browser.
+  - A long open-terminal session.
+
+## Redesign plan (agreed with the user on 2026-12-14; phases 1–6 built, passed live as v9)
 
 Goal: keep the loop of investigating a user report, isolating an anomaly and remediating it, in a more realistic system. The first incident type stays exposed credentials used by an attacker, but the structure should suit other incident types later.
 
@@ -618,28 +719,23 @@ Tested in a throwaway container from the ops image, with Forgejo 15.0.13 (LTS) a
 Each phase needs its own passing check before it counts as done. Phases 1–5 do not depend on the scenario choice.
 
 1. **Gateway and auth (production only):** the auth service, SHA-256 storage, the nginx gateway with redacted-key logging, and actor attribution. Check: unit and PostgreSQL tests, then the local stack. **Done 2026-12-14** (see Completed). Its k3s wiring passed live as v7 on 2026-12-15.
-2. **Test environment:** the test namespace, the `env` field and stream field, the test gateway, seeded target environment and decoys. Measure free-tier memory on a live run. **Built and checked locally 2026-12-15** (see Completed); the live check and memory measurement need a publish.
-3. **Key console:** roll-with-grace, revoke, hash search and audit. Remove the `keys` CLI. **Built and checked locally 2026-12-15** (see Completed).
-4. **Evaluator:** the resolved and failed rules plus outage timing. Remove the evidence form and gate. **Built and checked locally 2026-12-15** (see Completed).
-5. **Room:** rebuild it on the floci kit. **Built and checked locally 2026-12-15** (see Completed).
-6. **Scenarios and probes:** the three scenarios, the reset extended, `tools/live_console_probe.py` and `tools/live_new_scenario_probe.py` rewritten, then a live run. **Built and checked locally 2026-12-15** (see Completed); the live run needs a publish.
+2. **Test environment:** the test namespace, the `env` field and stream field, the test gateway, seeded target environment and decoys. Measure free-tier memory on a live run. **Built and checked locally 2026-12-15** (see Completed); passed live as v9 on 2026-12-15, memory included.
+3. **Key console:** roll-with-grace, revoke, hash search and audit. Remove the `keys` CLI. **Built and checked locally 2026-12-15** (see Completed); passed live as v9 on 2026-12-15.
+4. **Evaluator:** the resolved and failed rules plus outage timing. Remove the evidence form and gate. **Built and checked locally 2026-12-15** (see Completed); passed live as v9 on 2026-12-15.
+5. **Room:** rebuild it on the floci kit. **Built and checked locally 2026-12-15** (see Completed); passed live as v9 on 2026-12-15.
+6. **Scenarios and probes:** the three scenarios, the reset extended, `tools/live_console_probe.py` and `tools/live_new_scenario_probe.py` rewritten, then a live run. **Built and checked locally 2026-12-15** (see Completed); passed live as v9 on 2026-12-15.
 
 ## Queue
 
-1. **Live check of phases 2–6 (v8).** With the user's approval, publish with `bash playground/publish.sh`, then on a fresh run, from edge-01 as root (copy the probes with `labctl cp`):
-   - **Boot:** `labctl playground start` returns, and the first scenario (prod Support export) is ready with `logs_ready`. The preflight's `ci` check is green (ops-01 has no SSH). On edge-01, `forgejo-runner` and `partner-sync@{prod,test}` are active, and both setup runs succeeded.
-   - **Pods:** `kubectl get pods -A -o wide` shows `auth-api` ×2 in `platform`, `platform-api` ×2 plus four clients in `prod`, and `platform-api` ×1 plus four clients in `test`, all with 0 restarts. Test clients log `"outcome": "success"`.
-   - **Gateway and index:** `access.log` has both `"env":"prod"` and `"env":"test"` lines, with `nw_test_` hints only on test lines among `VALID` results, and some `WRONG_ENVIRONMENT`. In VictoriaLogs, `env:test` filters work, `stream:platform-audit env:test` events exist, and the key service's events have `env:shared`.
-   - **Learner path:** `tools/live_console_probe.py --static` on the first scenario, then alternate `tools/live_new_scenario_probe.py` and `tools/live_console_probe.py` until all three templates have resolved and at least one scenario was in test. Each resolve must end `resolved` with no disruption; this is the first live run of the console, the new evaluator, and all three paths (kubectl, the daemon's file and restart, the CI secret and re-run).
-   - **Failure outcomes:** after a new scenario each, `--mode wrong-key` once, and `--mode outage` once in production and once in test (repeat new scenarios until one lands in test), with at least one outage on the pipeline. This is the first live check of the outage watch on real client lines and of the rejected-run count.
-   - **Browser:** forward the Room (`labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`) and check the Room and the console in a headless browser: each of the three reports (ticket, channel message, email), the log link, the console's hash search, and a debrief. Through the iximiuz Room tab as well: the CI link opens `/ci/platform/billing-jobs` in a new tab, signed in as on-call. Pages and redirects stay under `/ci/`, the run log is readable, and editing a secret in the form works (Forgejo's same-site check must accept the proxied origin).
-   - **Memory and resets:** `free -m` on edge-01, app-01, app-02 and data-01, and `kubectl top pods -A`; compare with v7 (edge-01 264/973, app-01 822/1979, app-02 488/1475, data-01 231/973 MiB). Forgejo adds about 190 MiB on ops-01 (2560 MiB) and the runner about 25 MiB on edge-01, plus each run's job. ops-01's memory cannot be read directly (no SSH), so watch for its symptoms instead: the Room's `CI server` and `Log indexing` checks stay green across every reset, and VictoriaLogs answers queries throughout. Record each reset's provisioning time, which now covers eleven Deployments and the CI repository.
-2. **Optional:** a blind usability study and 35–45-minute open-browser-terminal observation. These are separate from the automated acceptance check.
+1. **The iximiuz Room tab (needs the owner).** In a signed-in browser on a fresh run, open the Room tab, follow the CI link (it should open `/ci/platform/billing-jobs` in a new tab, signed in as on-call), open a run's log, and edit a secret in the form. Forgejo's same-site check must accept the proxied origin, and redirects must stay under `/ci/`. If either fails, the fallback is a second Room tab for the CI instead of the in-Room link. While there, try the console's hash search in the UI (the live checks used the console API; vitest covers the UI).
+2. **Merge.** Everything is committed on `auth-redesign` (2026-12-15). Decide with the user whether it is ready to merge into `main`.
+3. **Optional, scenario 1's placeholder keys.** In the first minute and a half of a run, the clients send the build-time placeholder keys until the kubelet syncs their rebound Secrets. Scenario 1's index therefore holds about 180 client 401s and gateway `NOT_FOUND` lines before the incident, a possible red herring, and the phase waits about a minute on `service_bindings`. Restarting the client Deployments after the first `bind_services` would remove both. It touches the boot path, which broke in v6 and v8, so it needs a publish and a live boot check; the user has not decided yet.
+4. **Optional:** a blind usability study and 35–45-minute open-browser-terminal observation. These are separate from the automated acceptance check.
 
 ## Handoff rules
 
 - Read the plan and this ledger first.
-- Keep the controller seed, master copy of initial raw keys, and answer map only on `ops-01` at runtime. Distribute initial raw values only to their service binding (a Kubernetes Secret, the daemon's environment file, or the CI repository secret) or the selected leak (a diagnostics artifact, or the base64 line in the debug run's log). The new human replacement value is shown to the learner by the Room or CLI. Ordinary logs never contain raw keys; the gateway log shows only a redacted `key_hint`, and roster responses contain IDs and SHA-256 hashes.
+- Keep the controller seed, master copy of initial raw keys, and answer map only on `ops-01` at runtime. Distribute initial raw values only to their service binding (a Kubernetes Secret, the daemon's environment file, or the CI repository secret) or the selected leak (a diagnostics artifact, or the base64 line in the debug run's log). A replacement key is shown to the learner once, in the key console. Ordinary logs never contain raw keys; the gateway log shows only a redacted `key_hint`, and roster responses contain IDs and SHA-256 hashes.
 - Do not mark a live playground test or blind run complete until it has actually happened.
 - The user's interaction rules for learners:
   - no free-text forms or string parsing in the Room;
@@ -649,9 +745,9 @@ Each phase needs its own passing check before it counts as done. Phases 1–5 do
 
 ## Next actions
 
-1. Ask the user to publish phases 2–6 (v8), then run queue item 1. Ask before each publish: `playground/publish.sh` pushes public images and updates the playground. The ops and edge images now download Forgejo and its runner at build time (checksums pinned).
-2. Forgejo through the iximiuz tab proxy is the largest unknown. If the proxied origin breaks the same-site check on the secret form, or redirects leave `/ci/`, the fallback is a second Room tab for the CI rather than the in-Room link.
+1. v9 passed its live check (see the live validation history). The remaining items are the owner's check through the iximiuz Room tab and the merge decision (queue items 1–2). Ask before any further publish: `playground/publish.sh` pushes public images and updates the playground. If a push fails with `unknown blob` again, rerun the script. If it fails twice on the same image, run `docker --debug push` on that image to see which layer GHCR rejects.
+2. A free-tier run is destroyed about 20 minutes after creation unless a browser terminal stays open; SSH sessions and port-forwards do not count. Stage probes before starting a run, and expect to need a second run for a full check.
 3. To drive a live Room from a local browser, forward it through edge-01: `labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`.
-4. `tools/live_console_probe.py` has not run live yet. Its Kubernetes path (`kubectl patch --patch-file /dev/stdin`, `rollout restart`, waiting for the replacement's first use) and its outage modes have no local equivalent, because the local stack has no k3s clients. Its daemon and pipeline paths match what `e2e/local_stack.py` does locally, but under real systemd and journald.
+4. `tools/live_console_probe.py` passed live on v9 in every mode and path. Its Kubernetes path and outage modes still have no local equivalent, because the local stack has no k3s clients. In a browser check of the CI, wait for `load`, not `networkidle`: Forgejo's pages keep a connection open.
 5. The local stack runs VictoriaLogs for the log browser, but its controller has no `LOG_URL`, so index readiness and the outage watch are not exercised there. The outage query was checked separately against the VictoriaLogs binary from the ops image (phase 4 entry).
 6. Run a human usability or long browser-session check only on request. Record the participant's first queries, exact-key choice, completion time and browser terminal behavior. Do not describe that as complete until observed.
