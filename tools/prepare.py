@@ -82,9 +82,10 @@ def main():
     clients = []
     for env, service in [(env, service) for env in ("prod", "test")
                          for service in ("checkout", "invoice", "catalog", "export")]:
+        # No key until the controller installs the first scenario: a client with no key sends
+        # nothing, so no placeholder ever reaches the gateway or the logs.
         binding = {"apiVersion": "v1", "kind": "Secret",
-                   "metadata": {"name": service + "-key", "namespace": env},
-                   "type": "Opaque", "stringData": {"api_key": "unbound", "tenant_id": "unbound"}}
+                   "metadata": {"name": service + "-key", "namespace": env}, "type": "Opaque"}
         write("bindings/" + env + "-" + service + ".json", json.dumps(binding, indent=2))
         clients.append({"apiVersion": "apps/v1", "kind": "Deployment",
                         "metadata": {"name": service, "namespace": env},

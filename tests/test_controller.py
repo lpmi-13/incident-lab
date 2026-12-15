@@ -693,6 +693,68 @@ def test_reset_provisioning_rebuilds_the_world_in_order(tmp_path, monkeypatch):
     assert json.loads(controller.state_path.read_text())["phase"] == "ready"
 
 
+def test_first_provisioning_restarts_only_the_idle_clients(tmp_path, monkeypatch):
+    # The build's client Secrets hold no key, so the clients have sent nothing since boot. Installing
+    # the first scenario binds their keys and restarts them at once, instead of waiting a minute or
+    # more for the kubelet to refresh the mounted Secrets. The APIs have just started and nothing
+    # from an earlier scenario exists, so they are not restarted and the index is not wiped.
+    controller = bare_controller(tmp_path, make_scenario(b"f" * 32, "worker_bundle", True))
+    controller.state.update(phase="provisioning", scenario_number=1)
+    controller.auth_url = "http://auth.invalid"
+    controller.diagnostics_url = "http://diagnostics.invalid"
+    controller.admin_token = "private-test-token"
+    controller.kubeconfig = "/tmp/test-kubeconfig"
+    controller.manifest_dir = tmp_path / "manifests"
+    controller.manifest_dir.mkdir()
+    controller.log_url, controller.log_storage = "http://logs.invalid", str(tmp_path / "victorialogs")
+    steps = []
+
+    def fake_call(_base, path, **kwargs):
+        steps.append(kwargs.get("method", "GET") + " " + path)
+        return 200, {}, {}
+
+    def fake_run(command, **kwargs):
+        steps.append(" ".join(command))
+        return type("Result", (), {"stdout": b""})()
+
+    monkeypatch.setattr("lab.controller.call", fake_call)
+    monkeypatch.setattr(controller_module.subprocess, "run", fake_run)
+    controller.provision()
+
+    services = controller_module.SERVICES
+    restarts = [step for step in steps if " rollout restart " in step]
+    assert restarts == ["kubectl -n " + env + " rollout restart " + " ".join("deployment/" + s for s in services)
+                        for env in ("prod", "test")]
+    statuses = [step for step in steps if " rollout status " in step]
+    assert len(statuses) == 2 * len(services)
+    assert steps.index("kubectl apply -f -") < steps.index(restarts[0])  # Keys first, then restarts.
+    assert not any("platform-api" in step or "auth-api" in step or "-n platform" in step for step in steps)
+    assert not any(step.startswith(("systemctl", "DELETE")) for step in steps)  # No wipe, no cleanup.
+    assert "kubectl apply -f " + str(controller.manifest_dir) not in steps
+    assert controller.state["phase"] == "ready"
+
+
+def test_a_finished_run_is_never_shown_without_its_debrief(tmp_path, monkeypatch):
+    # /api/status reads the state without the lock. Summarizing calls the key service and the CI,
+    # so a phase that says the run is over before the summary exists showed an empty debrief
+    # (seen once in the local stack: no compromised keys in a resolved run's debrief).
+    controller = bare_controller(tmp_path, make_scenario(b"s" * 32))
+    phases_while_summarizing = []
+
+    def summarize():
+        phases_while_summarizing.append(controller.state["phase"])
+        controller.state["summary"] = {"compromised_keys": controller.state["target_ids"]}
+
+    monkeypatch.setattr(controller, "summarize", summarize)
+    for finish in (lambda: controller.finish("resolved"), lambda: controller.finish("failed", "outage"),
+                   controller.end):
+        controller.state["phase"] = "incident"
+        finish()
+        assert controller.public_status()["debrief"]["compromised_keys"] == controller.state["target_ids"]
+    assert phases_while_summarizing == ["incident"] * 3
+    assert controller.state["phase"] == "ended"
+
+
 def test_log_wipe_refuses_an_unsafe_storage_path(tmp_path, monkeypatch):
     controller = bare_controller(tmp_path, {})
     controller.log_url = "http://logs.invalid"

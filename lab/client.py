@@ -2,6 +2,11 @@
 
 It calls the business API through the gateway, like any other API consumer, and rereads its
 key on every request, so a restarted pod picks up a patched Secret.
+
+The build installs each client's Secret without a key; the controller adds one when it installs
+the first scenario. Until then the client sends nothing and logs nothing, so no keyless or
+placeholder request reaches the gateway or the logs. A key that is present but empty or wrong is
+still sent, and its rejection is logged like any other.
 """
 
 import json
@@ -10,8 +15,40 @@ import signal
 import sys
 import time
 import uuid
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+
+ROUTES = {"checkout": ("/v1/orders", "POST"),
+          "invoice": ("/v1/credits", "POST"),
+          "catalog": ("/v1/catalog", "GET"),
+          "export": ("/v1/exports", "POST")}
+
+
+def work_once(service, endpoint, binding_dir):
+    """One request with the bound key: its client line, or None while no key is bound yet."""
+    path, method = ROUTES[service]
+    try:
+        key = (binding_dir / "api_key").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return None
+    request_id = uuid.uuid4().hex
+    line = {"stream": "client", "service": service, "event": "legitimate_work", "request_id": request_id}
+    try:
+        tenant_id = (binding_dir / "tenant_id").read_text(encoding="utf-8").strip()
+        data = json.dumps({"tenant_id": tenant_id, "amount_cents": 750}).encode() if method == "POST" else None
+        req = Request(endpoint + path, data=data, method=method,
+                      headers={"Authorization": "Bearer " + key,
+                               "Content-Type": "application/json",
+                               "X-Request-ID": request_id})
+        with urlopen(req, timeout=5) as response:
+            response.read()
+        return {**line, "outcome": "success"}
+    except HTTPError as exc:
+        return {**line, "outcome": "failed", "status": exc.code}
+    except (URLError, OSError, ValueError) as exc:
+        return {**line, "outcome": "failed", "error_type": type(exc).__name__}
 
 
 def main():
@@ -19,33 +56,13 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     service = os.environ["SERVICE_NAME"]
     endpoint = os.environ.get("API_URL", "http://api-gateway")
-    path, method = {"checkout": ("/v1/orders", "POST"),
-                    "invoice": ("/v1/credits", "POST"),
-                    "catalog": ("/v1/catalog", "GET"),
-                    "export": ("/v1/exports", "POST")}[service]
+    binding_dir = Path(os.environ.get("BINDING_DIR", "/run/binding"))
     while True:
-        request_id = uuid.uuid4().hex
-        try:
-            key = open("/run/binding/api_key", encoding="utf-8").read().strip()
-            tenant_id = open("/run/binding/tenant_id", encoding="utf-8").read().strip()
-            data = json.dumps({"tenant_id": tenant_id, "amount_cents": 750}).encode() if method == "POST" else None
-            req = Request(endpoint + path, data=data, method=method,
-                          headers={"Authorization": "Bearer " + key,
-                                   "Content-Type": "application/json",
-                                   "X-Request-ID": request_id})
-            with urlopen(req, timeout=5) as response:
-                response.read()
-                print(json.dumps({"stream": "client", "service": service,
-                                  "event": "legitimate_work", "outcome": "success",
-                                  "request_id": request_id}), flush=True)
-        except HTTPError as exc:
-            print(json.dumps({"stream": "client", "service": service,
-                              "event": "legitimate_work", "outcome": "failed",
-                              "status": exc.code, "request_id": request_id}), flush=True)
-        except (URLError, OSError, ValueError) as exc:
-            print(json.dumps({"stream": "client", "service": service,
-                              "event": "legitimate_work", "outcome": "failed",
-                              "error_type": type(exc).__name__, "request_id": request_id}), flush=True)
+        record = work_once(service, endpoint, binding_dir)
+        if record is None:
+            time.sleep(1)  # Look again soon: the key arrives with the first scenario.
+            continue
+        print(json.dumps(record), flush=True)
         time.sleep(3)
 
 

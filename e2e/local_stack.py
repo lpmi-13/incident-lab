@@ -347,7 +347,8 @@ def main():
             raise RuntimeError("remediation did not pass: " + json.dumps(status.get("verification")))
         assert status["outcome"]["result"] == "resolved", status["outcome"]
         debrief = status["debrief"]
-        assert [k["credential_id"] for k in debrief["compromised_keys"]] == state["target_ids"]
+        compromised = [k["credential_id"] for k in debrief["compromised_keys"]]
+        assert compromised == state["target_ids"], (compromised, state["target_ids"])
         assert sorted(a["action"] for a in debrief["actions"]) == ["revoked", "rolled"]
         assert all(a["on_compromised_key"] for a in debrief["actions"]) and debrief["disruption"] == []
         assert debrief["leak"]["kind"] == ("capture" if template == "support_export" else "ci_run")

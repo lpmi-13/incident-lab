@@ -210,6 +210,10 @@ FRESH_SECONDS = {"kubernetes": 20, "systemd": 20, "ci": 90}
 # Restarted on reset so `kubectl logs` starts clean and clients load their new bindings at once.
 RESTART_ON_RESET = {PLATFORM_NAMESPACE: ("auth-api",),
                     **{env: ("platform-api", *SERVICES) for env in ENVS}}
+# Restarted when the first scenario is installed. The clients have been idle since boot, because
+# the build's Secrets hold no key; the kubelet would refresh their mounted Secrets only on its next
+# sync, a minute or more later. The APIs have just started, so they stay up.
+RESTART_ON_FIRST = {env: SERVICES for env in ENVS}
 # About a third of new scenarios happen in the test environment.
 TEST_ENV_SHARE = 1 / 3
 # How long the old key keeps working after a roll in the key console. None keeps it active
@@ -405,7 +409,9 @@ class Controller:
             # Never include command output: binding manifests carry raw synthetic keys.
             raise RuntimeError("kubectl " + args[0] + " unavailable") from exc
 
-    def bind_services(self, restart=False):
+    def bind_services(self, restart=None):
+        """Write each Kubernetes client's Secret, then restart the Deployments in `restart`
+        ({namespace: names}) and wait for them, so they use the new keys at once."""
         bindings = []
         for env, service, cid in self.bound({"kubernetes"}):
             key = self.key(cid)
@@ -420,10 +426,10 @@ class Controller:
         self.kubectl("apply", "-f", "-", stdin=json.dumps(
             {"apiVersion": "v1", "kind": "List", "items": bindings}).encode())
         if restart:
-            for namespace, names in RESTART_ON_RESET.items():
+            for namespace, names in restart.items():
                 self.kubectl("-n", namespace, "rollout", "restart",
                              *["deployment/" + name for name in names])
-            for namespace, names in RESTART_ON_RESET.items():
+            for namespace, names in restart.items():
                 for name in names:
                     self.kubectl("-n", namespace, "rollout", "status", "deployment/" + name,
                                  "--timeout=90s", timeout=100)
@@ -465,7 +471,7 @@ class Controller:
             if status != 200:
                 raise RuntimeError("business bootstrap failed")
         if self.kubeconfig:
-            self.bind_services(restart=reset)
+            self.bind_services(restart=RESTART_ON_RESET if reset else RESTART_ON_FIRST)
         if self.daemons:
             self.bind_daemons()
         if self.ci:
@@ -1223,19 +1229,21 @@ class Controller:
             return self.state["last_verification"]
 
     def finish(self, result, reason=None, detail=None):
-        self.state["phase"] = "complete" if result == "resolved" else "failed"
+        # The debrief's summary first, the phase last: /api/status reads the state without the
+        # lock, and a finished phase seen before its summary shows an empty debrief.
+        self.summarize()
         self.state["completed_at"] = utcnow().isoformat()
         self.state["outcome"] = {"result": result, "reason": reason, "detail": detail}
-        self.summarize()
+        self.state["phase"] = "complete" if result == "resolved" else "failed"
         self.save()
         return {"passed": result == "resolved", "facts": [] if result == "resolved" else [reason]}
 
     def end(self):
         """The learner gives up: reveal the debrief without a verdict."""
-        self.state["phase"] = "ended"
+        self.summarize()  # Before the phase, as in finish().
         self.state["completed_at"] = utcnow().isoformat()
         self.state["outcome"] = {"result": "ended", "reason": None, "detail": None}
-        self.summarize()
+        self.state["phase"] = "ended"
         self.save()
 
     def summarize(self):

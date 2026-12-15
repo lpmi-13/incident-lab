@@ -281,6 +281,23 @@ This file is the local handoff record. Update it immediately after each discrete
 - **Leak run number:** VictoriaLogs returns every field as a string, so the leak event's `run` was `"3"`, and `rerun_pipeline()` compared it with the API's integer `index_in_repo`. The probe treated the colleague's debug run as an ordinary run and re-ran it. The controller noticed (`rerun_printed_key: true` in the debrief) and the run still resolved, as designed. `investigate()` now converts `run` to an integer.
 - **Check:** `python3 -m py_compile`, `make check`, and the fixed probe's live runs (scenario 12 re-ran setup run 1, `rerun_printed_key: false`; see the v9 entry).
 
+### 2026-12-15 — No placeholder keys at boot, and a faster first scenario (local)
+
+- **User request:** improve the start of a run and make sure the clients' placeholder keys never show up in the logs (queue item 3 of the v9 check).
+- **Before:** the build's client Secrets held `api_key: "unbound"`. From boot, each of the eight Kubernetes clients sent it every 3 s, about 180 requests per run that the gateway rejected (`NOT_FOUND`, hint `unrecognized`) and logged in `stream:client` and `stream:gateway-access`. The first scenario's index is not wiped, so they were in the learner's search window. The first provisioning did not restart the clients, so they kept sending until the kubelet refreshed their mounted Secrets, about 60–90 s later. The phase waited on `service_bindings` meanwhile.
+- **Changes:**
+  - `tools/prepare.py`: the build's client Secrets have no data at all, so no placeholder exists anywhere in the images. `kubectl apply` adds the key later.
+  - `lab/client.py`: while its Secret has no `api_key` file, the client sends nothing and prints nothing, and looks again each second. A key that is present but empty or wrong is still sent, and its rejection is logged, so the outage watch still sees a learner who breaks a binding. The request code moved into `work_once()`, and `BINDING_DIR` (default `/run/binding`) makes it testable.
+  - `lab/controller.py`: the first provisioning restarts the eight client Deployments right after binding their keys and waits for them (`RESTART_ON_FIRST`), so the clients use real keys at once. The APIs have just started, so they are left alone, and nothing is wiped. Resets still restart everything in `RESTART_ON_RESET`. The partner-sync daemon was already clean (`ConditionPathExists` on its key file), and the pipeline has no repository until provisioning.
+- **Found on the way, also fixed:** `finish()` and `end()` set the finished phase before `summarize()`, which calls the key service and, for the pipeline, the CI. `/api/status` reads the state without the lock, so one local-stack run saw a resolved run whose debrief had no compromised keys. In the Room that shows as an empty debrief until the next 5-second poll. Both now summarize first and set the phase last. `e2e/local_stack.py` now prints both sides when the compromised keys differ.
+- **Check:**
+  - New `tests/test_client.py` (4 tests): no key means no request; a bound key is sent; an empty key is still sent and its 401 logged; and the real `python -m lab.client` prints nothing and sends nothing until its key appears, then works.
+  - `tests/test_controller.py`: the first provisioning applies the keys, then restarts exactly the four clients per environment, never the APIs or `auth-api`, with no log wipe or artifact cleanup. A finished run is never shown without its summary (fails on the old order).
+  - The PostgreSQL-backed suite passed (`115 passed`) and `make check` passed.
+  - `make images` passed. In the built images: the API image's client stayed silent with an empty binding and worked once a key was bound; the app-server image's 8 bindings contain no key or placeholder; the ops image has `RESTART_ON_FIRST`.
+  - `e2e/local_stack.py` passed four times in a row (twice in each environment) after the debrief fix. Before it, one failure in eight runs.
+- **Not checked:** live. The first provisioning's client restart on real k3s and the boot time it saves need a publish (v10: app-server, app-agent and ops images change) and a fresh run. Expect, from boot: no `NOT_FOUND` lines with an `unrecognized` hint and no failed `stream:client` lines, and `logs_ready` about a minute sooner than v9's 2 min 45 s.
+
 ## Live validation history
 
 Task 4B substrate and Task 5B live scenario checks are complete; dated results follow.
@@ -728,8 +745,8 @@ Each phase needs its own passing check before it counts as done. Phases 1–5 do
 ## Queue
 
 1. **The iximiuz Room tab (needs the owner).** In a signed-in browser on a fresh run, open the Room tab, follow the CI link (it should open `/ci/platform/billing-jobs` in a new tab, signed in as on-call), open a run's log, and edit a secret in the form. Forgejo's same-site check must accept the proxied origin, and redirects must stay under `/ci/`. If either fails, the fallback is a second Room tab for the CI instead of the in-Room link. While there, try the console's hash search in the UI (the live checks used the console API; vitest covers the UI).
-2. **Merge.** Everything is committed on `auth-redesign` (2026-12-15). Decide with the user whether it is ready to merge into `main`.
-3. **Optional, scenario 1's placeholder keys.** In the first minute and a half of a run, the clients send the build-time placeholder keys until the kubelet syncs their rebound Secrets. Scenario 1's index therefore holds about 180 client 401s and gateway `NOT_FOUND` lines before the incident, a possible red herring, and the phase waits about a minute on `service_bindings`. Restarting the client Deployments after the first `bind_services` would remove both. It touches the boot path, which broke in v6 and v8, so it needs a publish and a live boot check; the user has not decided yet.
+2. **Merge.** Everything through v9 is committed on `auth-redesign`; the boot change (item 3) is not yet. Decide with the user whether the branch is ready to merge into `main`, best after item 3's live check.
+3. **Publish and check the boot change (v10).** The placeholder-key and debrief-order changes are built and checked locally (see Completed). With the user's approval, run `bash playground/publish.sh` (v10). Then, on a fresh run: `start` returns, the first incident has `logs_ready` (v9 took 2 min 45 s), the index and the raw `access.log` from boot have no `unrecognized` hint and no failed `stream:client` lines, all eight client pods were restarted once during provisioning, and one new scenario still resets cleanly (`tools/live_new_scenario_probe.py`).
 4. **Optional:** a blind usability study and 35–45-minute open-browser-terminal observation. These are separate from the automated acceptance check.
 
 ## Handoff rules
@@ -745,7 +762,7 @@ Each phase needs its own passing check before it counts as done. Phases 1–5 do
 
 ## Next actions
 
-1. v9 passed its live check (see the live validation history). The remaining items are the owner's check through the iximiuz Room tab and the merge decision (queue items 1–2). Ask before any further publish: `playground/publish.sh` pushes public images and updates the playground. If a push fails with `unknown blob` again, rerun the script. If it fails twice on the same image, run `docker --debug push` on that image to see which layer GHCR rejects.
+1. v9 passed its live check (see the live validation history). The remaining items are the owner's check through the iximiuz Room tab, the merge decision, and publishing and checking the boot change as v10 (queue items 1–3). Ask before any further publish: `playground/publish.sh` pushes public images and updates the playground. If a push fails with `unknown blob` again, rerun the script. If it fails twice on the same image, run `docker --debug push` on that image to see which layer GHCR rejects.
 2. A free-tier run is destroyed about 20 minutes after creation unless a browser terminal stays open; SSH sessions and port-forwards do not count. Stage probes before starting a run, and expect to need a second run for a full check.
 3. To drive a live Room from a local browser, forward it through edge-01: `labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`.
 4. `tools/live_console_probe.py` passed live on v9 in every mode and path. Its Kubernetes path and outage modes still have no local equivalent, because the local stack has no k3s clients. In a browser check of the CI, wait for `load`, not `networkidle`: Forgejo's pages keep a connection open.
