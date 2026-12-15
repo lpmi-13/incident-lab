@@ -2,7 +2,7 @@
 
 This file is the local handoff record. Update it immediately after each discrete task is finished. A task is complete only when its listed check has passed. Keep unfinished work in the queue below.
 
-## Current state (2026-12-14)
+## Current state (2026-12-15)
 
 - The implementation is in this repository. The owner-only iximiuz playground is `incident-lab-2a99a5d5` at `https://labs.iximiuz.com/playgrounds/incident-lab-2a99a5d5`. Its manifest uses five neutral-name digest-pinned GHCR rootfs packages and the default Support export scenario. The superseded playground and all five superseded packages have been removed.
 - Authored live runs completed Support export one-key, Worker bundle one-key and two-key, and Release trace two-key. Live rotation, interruption, deleted-key repair, two-key failure after one containment, recovery from paused ingestion, and baseline maintenance were observed. The latest full PostgreSQL-backed suite passed on 2026-12-14 (`53 passed`, after redesign phase 1).
@@ -554,13 +554,15 @@ Each phase needs its own passing check before it counts as done. Phases 1–5 do
 
 ## Queue
 
-1. **Live check of phase 2.** With the user's approval, publish with `bash playground/publish.sh` (v8), then on a fresh run, from edge-01 as root:
+1. **Live check of phases 2–5 (v8).** With the user's approval, publish with `bash playground/publish.sh`, then on a fresh run, from edge-01 as root (copy the probes with `labctl cp`):
    - **Boot:** `labctl playground start` returns, and the first scenario (prod Support export) is ready with `logs_ready`.
    - **Pods:** `kubectl get pods -A -o wide` shows `auth-api` ×2 in `platform`, `platform-api` ×2 plus four clients in `prod`, and `platform-api` ×1 plus four clients in `test`, all with 0 restarts. Test clients log `"outcome": "success"`.
    - **Gateway and index:** `access.log` has both `"env":"prod"` and `"env":"test"` lines, with `nw_test_` hints only on test lines among `VALID` results, and some `WRONG_ENVIRONMENT`. In VictoriaLogs, `env:test` filters work, `stream:platform-audit env:test` events exist, and the key service's events have `env:shared`.
-   - **Probes:** run `tools/live_interim_probe.py --static`, then `tools/live_new_scenario_probe.py` until at least one scenario lands in test (check the environment in the debrief after completion), running the interim probe on each. Record the reset time, which now covers eleven Deployments.
-   - **Memory:** `free -m` on edge-01, app-01, app-02 and data-01, and `kubectl top pods -A`. Compare with v7: edge-01 264/973, app-01 822/1979, app-02 488/1475, data-01 231/973 MiB.
-2. **Redesign phases 3–6** (see Redesign plan). Settle the open questions with the user before phase 6. Phase 2's memory budget: after v7's resets, app-01 had 1157 MiB available, app-02 987, edge-01 708 and data-01 741. Phase 2's test namespace adds one business API (about 25 Mi) and four clients (about 11 Mi each); the key service is shared.
+   - **Learner path:** `tools/live_console_probe.py --static` on the first scenario, then alternate `tools/live_new_scenario_probe.py` and `tools/live_console_probe.py` until all three templates have resolved and at least one scenario was in test. Each resolve must end `resolved` with no disruption; this is the first live run of the console, service-key patching with kubectl, and the new evaluator.
+   - **Failure outcomes:** after a new scenario each, `--mode wrong-key` once, and `--mode outage` once in production and once in test (repeat new scenarios until one lands in test). This is the first live check of the outage watch on real client lines.
+   - **Browser:** forward the Room (`labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`) and check the Room and the console in a headless browser: the ticket, the log link, the console's hash search, and a debrief.
+   - **Memory and resets:** `free -m` on edge-01, app-01, app-02 and data-01, and `kubectl top pods -A`; compare with v7 (edge-01 264/973, app-01 822/1979, app-02 488/1475, data-01 231/973 MiB). Record each reset's provisioning time, which now covers eleven Deployments.
+2. **Redesign phase 6** (see Redesign plan). Settle the open questions with the user first. Phase 2's memory budget: after v7's resets, app-01 had 1157 MiB available, app-02 987, edge-01 708 and data-01 741.
 3. **Optional:** a blind usability study and 35–45-minute open-browser-terminal observation. These are separate from the automated acceptance check.
 
 ## Handoff rules
@@ -576,10 +578,9 @@ Each phase needs its own passing check before it counts as done. Phases 1–5 do
 
 ## Next actions
 
-1. Ask the user to publish phase 2 (v8), then run queue item 1. Ask before each publish: `playground/publish.sh` pushes public images and updates the playground.
-2. Then redesign phase 3 (key console). Show expiry as a state so the expired decoy cannot pass for active, and make the environment switcher the console's main filter, since every owner now has same-named keys in both environments.
-3. Before phase 6, settle the open scenario questions with the user.
-4. To drive a live Room from a local browser, forward it through edge-01: `labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`.
-5. `tools/live_e2e.py` matches v5 only: it expects `identity-audit` authentication events and `credential_id` fields, which v6 removed. For v6+ use `tools/live_interim_probe.py` until phase 6 rewrites both.
-6. Local checks cannot catch index-readiness gaps: `log_seen()` returns True without a `log_url`, and the local stack has no VictoriaLogs. Consider adding VictoriaLogs to `e2e/local_stack.py` (phase 2 adds the `env` stream field there anyway).
-7. Run a human usability or long browser-session check only on request. Record the participant's first queries, exact-key choice, completion time and browser terminal behavior. Do not describe that as complete until observed.
+1. Ask the user to publish phases 2–5 (v8), then run queue item 1. Ask before each publish: `playground/publish.sh` pushes public images and updates the playground.
+2. Before phase 6, settle the open scenario questions with the user.
+3. To drive a live Room from a local browser, forward it through edge-01: `labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`.
+4. `tools/live_console_probe.py` has not run live yet. Its service path (`kubectl patch --patch-file /dev/stdin`, `rollout restart`, waiting for the replacement's first use) and its outage modes have no local equivalent, because the local stack has no k3s clients.
+5. The local stack runs VictoriaLogs for the log browser, but its controller has no `LOG_URL`, so index readiness and the outage watch are not exercised there. The outage query was checked separately against the VictoriaLogs binary from the ops image (phase 4 entry).
+6. Run a human usability or long browser-session check only on request. Record the participant's first queries, exact-key choice, completion time and browser terminal behavior. Do not describe that as complete until observed.
