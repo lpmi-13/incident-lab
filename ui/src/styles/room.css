@@ -1,5 +1,5 @@
-/* The Room. One loud element: the customer's ticket, the only light surface on the page,
-   because it is the one thing that comes from outside the platform. Everything else is the
+/* The Room. One loud element: the report that opens the incident, the only light surface on
+   the page, because it is the one thing that reaches you from outside the platform. Everything else is the
    console kit, kept quiet. */
 
 .room {
@@ -50,19 +50,20 @@
     min-width: 0;
 }
 
-/* ─── The ticket ─────────────────────────────────────────────────────────── */
+/* ─── The report ─────────────────────────────────────────────────────────── */
+/* A ticket, a channel message or an email: one paper surface, each in its own shape. */
 
-.ticket {
-    padding: 28px 36px 34px;
+.report {
+    padding: 24px 36px 32px;
     border-radius: 10px;
     background: var(--paper);
     color: var(--paper-ink);
     box-shadow: 0 1px 0 rgba(255, 255, 255, 0.6) inset, 0 18px 40px -24px rgba(0, 0, 0, 0.8);
 }
 
-.ticket-head {
+.report-head {
     display: flex;
-    justify-content: space-between;
+    align-items: center;
     gap: 16px;
     padding-bottom: 14px;
     border-bottom: 1px solid var(--paper-rule);
@@ -70,12 +71,24 @@
     font-size: 13px;
 }
 
-.ticket-ref {
+.report-head > :last-child {
+    margin-left: auto;
+}
+
+.report-place {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--paper-ink);
+    font-weight: 600;
+}
+
+.report-ref {
     font-size: 12px;
 }
 
-.ticket-subject {
-    max-width: 22ch;
+.report-subject {
+    max-width: 24ch;
     margin: 22px 0 6px;
     font-size: clamp(26px, 3.4vw, 36px);
     font-weight: 700;
@@ -83,33 +96,101 @@
     letter-spacing: -0.015em;
 }
 
-.ticket-from {
+.report-from {
     margin: 0 0 18px;
     color: var(--paper-muted);
     font-size: 14px;
 }
 
-.ticket-body {
+.report-body {
     max-width: 60ch;
     margin: 0;
     font-size: 19px;
     line-height: 1.6;
 }
 
-.ticket.waiting {
+.report-role {
+    margin-left: 6px;
+    color: var(--paper-muted);
+    font-size: 14px;
+    font-weight: 400;
+}
+
+/* A message in an internal channel: who said it, then what they said. */
+.chat-message {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr);
+    gap: 14px;
+    margin-top: 22px;
+}
+
+.avatar {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border-radius: 8px;
+    background: var(--button-primary-bg);
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: 600;
+}
+
+.chat-author {
+    margin: 0 0 4px;
+    font-size: 16px;
+    font-weight: 700;
+}
+
+.chat .report-body {
+    font-size: 21px;
+}
+
+/* An email: its headers, its subject, then the letter. */
+.email-headers {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 4px 14px;
+    margin: 16px 0 0;
+    font-size: 14px;
+}
+
+.email-headers dt {
+    color: var(--paper-muted);
+}
+
+.email-headers dd {
+    margin: 0;
+}
+
+.email .report-subject {
+    margin-top: 18px;
+    margin-bottom: 16px;
+}
+
+.email-body p {
+    margin: 0 0 12px;
+    white-space: pre-line;
+}
+
+.email-body p:last-child {
+    margin-bottom: 0;
+}
+
+.report.waiting {
     background: transparent;
     color: var(--text);
     border: 1px dashed var(--border-hover);
     box-shadow: none;
 }
 
-.ticket.waiting .ticket-subject {
+.report.waiting .report-subject {
     margin-top: 0;
     max-width: none;
     font-size: 24px;
 }
 
-.ticket.waiting .ticket-body {
+.report.waiting .report-body {
     color: var(--text-2);
     font-size: 15px;
 }
@@ -484,8 +565,12 @@ a.tool:hover {
         grid-template-columns: minmax(0, 1fr);
     }
 
-    .ticket {
-        padding: 22px 22px 26px;
+    .report {
+        padding: 20px 22px 26px;
+    }
+
+    .report-head {
+        flex-wrap: wrap;
     }
 }
 

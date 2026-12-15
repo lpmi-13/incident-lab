@@ -6,7 +6,7 @@ import {formatRelative} from '../lib/format'
 import type {Preflight, RoomStatus} from '../lib/types'
 import {Debrief} from './Debrief'
 import {Guide, Rules} from './Guide'
-import {Ticket} from './Ticket'
+import {Notice} from './Notice'
 import {summarize} from './text'
 
 const HINTS = 3
@@ -125,9 +125,9 @@ export function RoomApp() {
 
             <div className="room-grid">
                 <main className="room-main">
-                    <Ticket ticket={status?.ticket ?? null} phase={phase}/>
+                    <Notice notice={status?.notice ?? null} phase={phase}/>
                     {status?.debrief ? (
-                        <Debrief debrief={status.debrief} organization={status.ticket?.organization ?? null}
+                        <Debrief debrief={status.debrief} customer={status.notice?.customer ?? null}
                                  onNewScenario={() => setDialog('new')} busy={busy || phase === 'provisioning'}/>
                     ) : status && (
                         <>
@@ -146,13 +146,13 @@ export function RoomApp() {
                         {flagged ? (
                             <a className="tool" href={flagged} target="_blank" rel="noopener">
                                 <ScrollText size={16} aria-hidden="true"/>
-                                <span><strong>Flagged activity</strong><span>The log search for this ticket</span></span>
+                                <span><strong>Flagged activity</strong><span>The log search for this report</span></span>
                                 <ExternalLink size={13} className="external" aria-label="opens in a new tab"/>
                             </a>
                         ) : (
                             <div className="tool disabled" aria-disabled="true">
                                 <ScrollText size={16} aria-hidden="true"/>
-                                <span><strong>Flagged activity</strong><span>{phase === 'incident' ? 'Indexing the logs…' : 'Opens when a ticket arrives'}</span></span>
+                                <span><strong>Flagged activity</strong><span>{phase === 'incident' ? 'Indexing the logs…' : 'Opens when a report arrives'}</span></span>
                             </div>
                         )}
                         <a className="tool" href="/console/" target="_blank" rel="noopener">
@@ -240,7 +240,7 @@ export function RoomApp() {
                         <p>
                             {inProgress
                                 ? "A new scenario starts with a fresh seed, and this one's debrief won't be shown."
-                                : "Its ticket, keys and logs replace this one's."}
+                                : "Its report, keys and logs replace this one's."}
                         </p>
                         <div className="modal-footer">
                             <button type="button" className="button" onClick={() => setDialog(null)}>Cancel</button>

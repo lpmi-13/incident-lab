@@ -197,10 +197,10 @@ def main():
         for page in ("/", "/console/"):
             with urlopen("http://127.0.0.1:58081" + page, timeout=5) as response:
                 assert response.status == 200 and b'id="root"' in response.read()
-        # The customer's ticket opens the incident without naming its environment.
-        ticket = get("http://127.0.0.1:58081/api/status")[1]["ticket"]
-        assert ticket["subject"] and ticket["organization"]
-        assert not any(word in json.dumps(ticket).lower() for word in ("prod", "test"))
+        # The report that opens the incident never names its environment.
+        notice = get("http://127.0.0.1:58081/api/status")[1]["notice"]
+        assert notice["channel"] in ("ticket", "chat", "email") and notice["body"] and notice["customer"]
+        assert not any(word in json.dumps(notice).lower() for word in ("prod", "test"))
         # The key console finds the leaked key's record by its hash and acts as the learner.
         target = next(c for c in state["credentials"] if c["credential_id"] == state["target_ids"][0])
         listing = get("http://127.0.0.1:58081/api/console/keys")[1]

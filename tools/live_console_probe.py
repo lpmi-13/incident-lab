@@ -121,9 +121,9 @@ def investigate():
     """Follow the attacker's gateway lines to the leak, and the leak's hashes to the console."""
     status = room("/api/status")
     assert status["phase"] == "incident" and status["logs_ready"], status["phase"]
-    ticket = status["ticket"]
-    assert ticket and not re.search(r"\b(prod|production|test)\b", json.dumps(ticket), re.I), \
-        "the ticket names an environment"
+    notice = status["notice"]
+    assert notice and not re.search(r"\b(prod|production|test)\b", json.dumps(notice), re.I), \
+        "the report names an environment"
     attacks = wait_for(lambda: query("stream:gateway-access source_label:simulated-client-*"),
                        120, "attacker gateway lines")
     attack_env = {row["env"] for row in attacks}
@@ -188,6 +188,7 @@ def resolve(report):
     assert all(action["on_compromised_key"] for action in debrief["actions"])
     report.setdefault("scenarios", []).append({
         "mode": "resolve", "scenario_number": status["scenario_number"], "template": debrief["template"],
+        "reported_by": status["notice"]["channel"],
         "env": env, "steps": steps, "decoys_in_artifact": [{"id": r["credential_id"], "status": r["status"]}
                                                             for h, r in matched.items() if h not in targets],
         "disruption": debrief["disruption"], "resolve_seconds": round(time.monotonic() - started, 1),

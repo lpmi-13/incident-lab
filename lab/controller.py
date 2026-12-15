@@ -204,23 +204,32 @@ CREDENTIAL_ID = r"cred_[a-f0-9]{16}"
 # Seconds a client may be offline because of the learner's key changes: none in production, and
 # under a minute in test, where the disruption is still reported in the debrief.
 OUTAGE_ALLOWANCE = {"prod": 0, "test": 60}
-# The customer's ticket opens each incident. It never names the environment: finding it is part
-# of the work. Reporters are never principals, so a name in a ticket is not a lead to a key.
+# How the problem is first reported differs by scenario: a customer's support ticket, an
+# engineer's message in an internal channel, or a manager's email. No report names the
+# environment: finding it is part of the work. Reporters are never principals, so a name in a
+# report is not a lead to a key. {customer} is the tenant whose data or account was touched.
 REPORTER_FIRST = ("Dana", "Ari", "Jules", "Imani", "Noor", "Theo", "Lena", "Malik")
 REPORTER_LAST = ("Ortiz", "Lindqvist", "Brennan", "Haddad", "Iwata", "Moreau", "Novak", "Reyes")
-TICKETS = {
-    "support_export": ("An export we didn't start",
-                       "Hi, our account activity shows a full data export that nobody on our team "
-                       "started. We haven't given anyone new access. Can you find out who ran it and "
-                       "make sure it can't happen again?"),
-    "worker_bundle": ("A very large export from our account",
-                      "We were just notified that an export of 50,000 rows from our account finished. "
-                      "Our scheduled exports are about 1,200 rows, and nobody here asked for this one. "
-                      "Can you check what happened?"),
-    "release_trace": ("A credit we didn't ask for",
-                      "Our account shows a $2,000.00 credit that was approved a few minutes ago. We "
-                      "didn't request one, and our usual adjustments are much smaller. Could someone "
-                      "look into it?"),
+NOTICES = {
+    "support_export": {
+        "channel": "ticket", "role": None, "place": "Customer support",
+        "subject": "An export we didn't start",
+        "body": "Hi, our account activity shows a full data export that nobody on our team started. "
+                "We haven't given anyone new access. Can you find out who ran it and make sure it "
+                "can't happen again?"},
+    "worker_bundle": {
+        "channel": "chat", "role": "Data platform engineer", "place": "#data-platform",
+        "subject": None,
+        "body": "Heads up: an export for {customer} just finished with 50,000 rows. Their scheduled "
+                "exports are about 1,200 rows, and nobody on our side started this one. Can whoever "
+                "is on call take a look?"},
+    "release_trace": {
+        "channel": "email", "role": "Finance operations manager", "place": "Platform on-call",
+        "subject": "Unapproved credit on {customer}",
+        "body": "Hi team,\n\nOur reconciliation just flagged a $2,000.00 credit on {customer}'s "
+                "account, approved a few minutes ago. Nobody in finance approved it, and credits that "
+                "size need my sign-off. Can you find out where it came from and make sure it can't "
+                "happen again?\n\nThanks,\n{first}"},
 }
 RULES = ["Change only keys that were exposed. Rolling or revoking any other key, in either environment, ends the exercise as failed.",
          "Keep clients working. A production client rejected before it uses its new key fails the exercise; in test, a disruption under a minute is allowed."]
@@ -1118,18 +1127,26 @@ class Controller:
                            if disrupted_seconds(record, now) > 0],
         }
 
-    def ticket(self):
+    def notice(self):
+        """The report that opens the incident, once it has begun."""
         if not self.state.get("incident_at"):
             return None
         target = self.key(self.state["target_ids"][0])
         tenant_id = next(p["tenant_id"] for p in self.state["principals"]
                          if p["principal_id"] == target["principal_id"])
-        rng = random.Random(self.state["seed"] + ":ticket")
-        subject, body = TICKETS[self.state["template"]]
-        return {"reference": "T-" + str(rng.randint(1000, 9999)),
-                "reporter": rng.choice(REPORTER_FIRST) + " " + rng.choice(REPORTER_LAST),
-                "organization": next(t["name"] for t in self.state["tenants"] if t["tenant_id"] == tenant_id),
-                "subject": subject, "body": body, "received_at": iso(self.state["incident_at"])}
+        customer = next(t["name"] for t in self.state["tenants"] if t["tenant_id"] == tenant_id)
+        rng = random.Random(self.state["seed"] + ":notice")
+        first, last = rng.choice(REPORTER_FIRST), rng.choice(REPORTER_LAST)
+        reference = "T-" + str(rng.randint(1000, 9999))
+        notice = NOTICES[self.state["template"]]
+        fill = {"customer": customer, "first": first}
+        return {"channel": notice["channel"], "author": first + " " + last,
+                # A customer writes as their organization; staff write in their role.
+                "role": notice["role"] or customer, "place": notice["place"],
+                "reference": reference if notice["channel"] == "ticket" else None,
+                "subject": notice["subject"].format(**fill) if notice["subject"] else None,
+                "body": notice["body"].format(**fill), "customer": customer,
+                "received_at": iso(self.state["incident_at"])}
 
     def public_status(self):
         phase = self.state["phase"]
@@ -1142,7 +1159,7 @@ class Controller:
         result = {"phase": phase, "scenario_number": self.state.get("scenario_number", 1),
                   "started_at": self.state["started_at"], "incident_at": self.state["incident_at"],
                   "logs_ready": bool(self.state.get("logs_ready")),
-                  "ticket": self.ticket() if phase != "provisioning" else None,
+                  "notice": self.notice() if phase != "provisioning" else None,
                   "lead": {"instruction": lead,
                            "query": f"stream:platform-audit event:{event} outcome:success"},
                   "rules": RULES,

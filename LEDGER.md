@@ -213,6 +213,17 @@ This file is the local handoff record. Update it immediately after each discrete
   - Screenshots in headless Chromium of the incident, waiting, failed and resolved states at 1440 px, and the incident at 390 px, from a preview server with a real scenario's world. There were no page or console errors.
 - **Not checked:** the Room on a live run through the iximiuz tab proxy.
 
+### 2026-12-15 — Three ways an incident is reported (local)
+
+- **User decision:** the original issue reaches the learner through different avenues: a ticket from a user, an engineer's message in an internal channel, and an email from a manager.
+- **Mapping** (`NOTICES` in `lab/controller.py`), one avenue per current scenario:
+  - Support export: a **customer's support ticket** ("An export we didn't start"), with a reference and the customer's organization.
+  - Worker bundle: a **data platform engineer's message in #data-platform** about a 50,000-row export for the customer.
+  - Release trace: an **email from the finance operations manager to Platform on-call** about an unapproved $2,000.00 credit on the customer's account.
+- `/api/status` now has `notice` (channel, author, role, place, reference, subject, body, customer, received time) in place of `ticket`. No report names the environment, a key or a principal; authors come from their own name list. The Room renders each in its own shape on the same paper surface: a ticket, a channel message with an avatar, or an email with From and To. The Room's wording says "report" and "incident" instead of "ticket".
+- When phase 6 settles the scenarios, each one keeps a distinct avenue.
+- **Check:** `make check` (vitest 16, including one test per avenue), the PostgreSQL-backed suite (`92 passed`, with a test that the three scenarios use three different avenues and the incident test checking each report for every template and environment), `make images` and `e2e/local_stack.py --env prod` passed. Screenshots of all three reports in headless Chromium showed no errors.
+
 ## Live validation history
 
 Task 4B substrate and Task 5B live scenario checks are complete; dated results follow.
@@ -523,7 +534,7 @@ Goal: keep the loop of investigating a user report, isolating an anomaly and rem
     - Build in a multi-stage Docker build; Python keeps serving the static files.
     - Bundle Sora and Space Mono locally instead of loading Google Fonts.
   - **Room:**
-    - The customer's ticket is the hero, and it does not name the environment.
+    - The report that opens the incident is the hero, and it does not name the environment. **User decision 2026-12-15:** each scenario is reported through a different avenue: a ticket from a user (customer), an engineer's message in an internal channel, and an email from a manager.
     - Investigate → Isolate → Remediate is a fixed guide, not a progress tracker.
     - A side area holds the tools (Logs, Key console, terminal), service health, the outcome, hints, the debrief and the new-scenario button.
   - **Console:**
@@ -560,7 +571,7 @@ Each phase needs its own passing check before it counts as done. Phases 1–5 do
    - **Gateway and index:** `access.log` has both `"env":"prod"` and `"env":"test"` lines, with `nw_test_` hints only on test lines among `VALID` results, and some `WRONG_ENVIRONMENT`. In VictoriaLogs, `env:test` filters work, `stream:platform-audit env:test` events exist, and the key service's events have `env:shared`.
    - **Learner path:** `tools/live_console_probe.py --static` on the first scenario, then alternate `tools/live_new_scenario_probe.py` and `tools/live_console_probe.py` until all three templates have resolved and at least one scenario was in test. Each resolve must end `resolved` with no disruption; this is the first live run of the console, service-key patching with kubectl, and the new evaluator.
    - **Failure outcomes:** after a new scenario each, `--mode wrong-key` once, and `--mode outage` once in production and once in test (repeat new scenarios until one lands in test). This is the first live check of the outage watch on real client lines.
-   - **Browser:** forward the Room (`labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`) and check the Room and the console in a headless browser: the ticket, the log link, the console's hash search, and a debrief.
+   - **Browser:** forward the Room (`labctl port-forward RUN -m edge-01 -L 127.0.0.1:28480:ops-01:8080`) and check the Room and the console in a headless browser: each of the three reports (ticket, channel message, email), the log link, the console's hash search, and a debrief.
    - **Memory and resets:** `free -m` on edge-01, app-01, app-02 and data-01, and `kubectl top pods -A`; compare with v7 (edge-01 264/973, app-01 822/1979, app-02 488/1475, data-01 231/973 MiB). Record each reset's provisioning time, which now covers eleven Deployments.
 2. **Redesign phase 6** (see Redesign plan). Settle the open questions with the user first. Phase 2's memory budget: after v7's resets, app-01 had 1157 MiB available, app-02 987, edge-01 708 and data-01 741.
 3. **Optional:** a blind usability study and 35–45-minute open-browser-terminal observation. These are separate from the automated acceptance check.

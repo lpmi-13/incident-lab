@@ -43,13 +43,20 @@ export interface RolledKey {
 
 export type Phase = 'provisioning' | 'ready' | 'baseline' | 'incident' | 'complete' | 'failed' | 'ended'
 
-/** The customer's report that opens an incident. It never names the environment. */
-export interface Ticket {
-    reference: string
-    reporter: string
-    organization: string
-    subject: string
+/** The report that opens an incident: a customer's ticket, an engineer's message, or a manager's email.
+ *  It never names the environment. */
+export interface Notice {
+    channel: 'ticket' | 'chat' | 'email'
+    author: string
+    /** The author's role, or for a customer their organization. */
+    role: string
+    /** The support queue, the channel (#data-platform) or the email's recipient. */
+    place: string
+    reference: string | null
+    subject: string | null
     body: string
+    /** The organization whose data or account was touched. */
+    customer: string
     received_at: string
 }
 
@@ -111,7 +118,7 @@ export interface RoomStatus {
     started_at: string | null
     incident_at: string | null
     logs_ready: boolean
-    ticket: Ticket | null
+    notice: Notice | null
     lead: {instruction: string; query: string}
     rules: string[]
     session_notice: string

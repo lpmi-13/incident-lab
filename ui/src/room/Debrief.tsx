@@ -17,9 +17,9 @@ function EnvTag({env}: {env: 'prod' | 'test' | null}) {
     return <span className={'env-tag ' + env}>{env === 'prod' ? 'Production' : 'Test'}</span>
 }
 
-export function Debrief({debrief, organization, onNewScenario, busy}: {
+export function Debrief({debrief, customer, onNewScenario, busy}: {
     debrief: DebriefData
-    organization: string | null
+    customer: string | null
     onNewScenario: () => void
     busy: boolean
 }) {
@@ -44,7 +44,7 @@ export function Debrief({debrief, organization, onNewScenario, busy}: {
             )}
 
             <h3>What happened</h3>
-            <p>{story(debrief, organization)}</p>
+            <p>{story(debrief, customer)}</p>
             <p>
                 It happened in {ENV_WORD[debrief.env]}. The attacker sent {debrief.attack_requests} request
                 {debrief.attack_requests === 1 ? '' : 's'} with the exposed key through the {ENV_WORD[debrief.env]} gateway.

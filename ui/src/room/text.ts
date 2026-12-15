@@ -8,7 +8,7 @@ const FACT_TEXT: Record<string, string> = {
     'a replacement is not yet in use by its service': "A replacement key isn't in use by its service yet.",
     'verification pending': 'The first check runs in a few seconds.',
     'verification unavailable': "The check couldn't reach a service. It retries every few seconds.",
-    'incident has not begun': 'Checks start when the ticket arrives.',
+    'incident has not begun': 'Checks start when the incident is reported.',
 }
 
 export type Tone = 'neutral' | 'info' | 'ok' | 'error'
@@ -39,7 +39,7 @@ export function summarize(status: RoomStatus): Summary {
                 lines: ['The services are being reset with a fresh seed. This takes a minute or two.']}
         case 'ready':
         case 'baseline':
-            return {tone: 'neutral', title: 'Waiting for a ticket',
+            return {tone: 'neutral', title: 'Waiting for a report',
                 lines: ['Read the rules and the guide while you wait.']}
         case 'complete':
             return {tone: 'ok', title: 'Resolved', lines: ['Every exposed key is rejected and its replacement is in use.']}
@@ -49,13 +49,13 @@ export function summarize(status: RoomStatus): Summary {
             return {tone: 'neutral', title: 'Ended', lines: ['You ended this scenario. The debrief shows what happened.']}
         case 'incident':
             if (!status.logs_ready) {
-                return {tone: 'info', title: 'Ticket open', lines: ['The logs for this ticket are still being indexed.']}
+                return {tone: 'info', title: 'Incident open', lines: ['The logs for this incident are still being indexed.']}
             }
             if (status.verification?.passed) {
                 return {tone: 'ok', title: 'Fix holding',
                     lines: ['Every exposed key is rejected and its replacement is in use. Hold steady while this is confirmed.']}
             }
-            return {tone: 'info', title: 'Ticket open',
+            return {tone: 'info', title: 'Incident open',
                 lines: [...new Set((status.verification?.facts ?? ['verification pending'])
                     .map((fact) => FACT_TEXT[fact] ?? fact))]}
     }
@@ -92,8 +92,8 @@ export function rollText(grace: number | null): string {
 }
 
 /** How the key leaked and what was done with it, told once the run is over. */
-export function story(debrief: Debrief, organization: string | null): string {
-    const whose = organization ? organization + "'s" : "the customer's"
+export function story(debrief: Debrief, customer: string | null): string {
+    const whose = customer ? customer + "'s" : "the customer's"
     const keys = debrief.compromised_keys.length === 1 ? 'the key' : 'one of the keys'
     const artifact = debrief.artifact_id ? ` (${debrief.artifact_id})` : ''
     switch (debrief.template) {

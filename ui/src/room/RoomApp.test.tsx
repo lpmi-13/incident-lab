@@ -1,21 +1,31 @@
 import {fireEvent, render, screen, waitFor, within} from '@testing-library/react'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
-import type {Debrief, RoomStatus} from '../lib/types'
+import type {Debrief, Notice, RoomStatus} from '../lib/types'
 import {RoomApp} from './RoomApp'
 
-const TICKET = {
-    reference: 'T-4821', reporter: 'Dana Ortiz', organization: 'North Quay',
-    subject: "A credit we didn't ask for",
-    body: "Our account shows a $2,000.00 credit that was approved a few minutes ago.",
-    received_at: new Date(Date.now() - 4 * 60_000).toISOString(),
+const RECEIVED = new Date(Date.now() - 4 * 60_000).toISOString()
+
+const NOTICES: Record<Notice['channel'], Notice> = {
+    ticket: {channel: 'ticket', author: 'Dana Ortiz', role: 'North Quay', place: 'Customer support',
+             reference: 'T-4821', subject: "An export we didn't start",
+             body: 'Hi, our account activity shows a full data export that nobody on our team started.',
+             customer: 'North Quay', received_at: RECEIVED},
+    chat: {channel: 'chat', author: 'Noor Haddad', role: 'Data platform engineer', place: '#data-platform',
+           reference: null, subject: null,
+           body: 'Heads up: an export for North Quay just finished with 50,000 rows.',
+           customer: 'North Quay', received_at: RECEIVED},
+    email: {channel: 'email', author: 'Lena Moreau', role: 'Finance operations manager', place: 'Platform on-call',
+            reference: null, subject: 'Unapproved credit on North Quay',
+            body: "Hi team,\n\nOur reconciliation just flagged a $2,000.00 credit on North Quay's account.\n\nThanks,\nLena",
+            customer: 'North Quay', received_at: RECEIVED},
 }
 
 const RULES = ['Change only keys that were exposed.', 'Keep clients working.']
 
 function status(overrides: Partial<RoomStatus>): RoomStatus {
     return {
-        phase: 'incident', scenario_number: 3, started_at: null, incident_at: TICKET.received_at,
-        logs_ready: true, ticket: TICKET,
+        phase: 'incident', scenario_number: 3, started_at: null, incident_at: RECEIVED,
+        logs_ready: true, notice: NOTICES.email,
         lead: {instruction: 'Compare successful credit approvals and check the amount.',
                query: 'stream:platform-audit event:credit_approved outcome:success'},
         rules: RULES, session_notice: 'Free-tier sessions may end after 20 minutes.',
@@ -67,7 +77,7 @@ beforeEach(() => {
             return respond(current)
         }
         if (path === '/api/scenarios') {
-            current = status({phase: 'provisioning', scenario_number: 4, ticket: null, logs_ready: false})
+            current = status({phase: 'provisioning', scenario_number: 4, notice: null, logs_ready: false})
             return respond(current, 202)
         }
         return respond({error: 'not_found'}, 404)
@@ -79,17 +89,25 @@ afterEach(() => {
 })
 
 describe('room', () => {
-    it('leads with the customer ticket, which never names the environment', async () => {
+    it.each([
+        ['ticket', "An export we didn't start", ['Customer support', 'T-4821', 'From Dana Ortiz, North Quay']],
+        ['chat', 'Noor Haddad Data platform engineer', ['data-platform', 'Posted']],
+        ['email', 'Unapproved credit on North Quay', ['Lena Moreau, Finance operations manager', 'Platform on-call', 'Thanks,']],
+    ] as const)('leads with the %s that reports the incident, never naming the environment', async (channel, title, parts) => {
+        current = status({notice: NOTICES[channel]})
         render(<RoomApp/>)
-        const heading = await screen.findByRole('heading', {level: 1, name: TICKET.subject})
-        const ticket = heading.closest('article')!
-        expect(within(ticket).getByText('From Dana Ortiz, North Quay')).toBeInTheDocument()
-        expect(within(ticket).getByText(TICKET.body)).toBeInTheDocument()
-        expect(within(ticket).getByText('T-4821')).toBeInTheDocument()
-        expect(ticket.textContent).not.toMatch(/\b(prod|production|test)\b/i)
-        // The rules come before the guide, and the guide's three steps are fixed.
-        const rules = screen.getByRole('heading', {name: 'Before you change a key'})
-        const guide = screen.getByRole('heading', {name: 'Working the ticket'})
+        const heading = await screen.findByRole('heading', {level: 1, name: title})
+        const notice = heading.closest('article')!
+        expect(notice).toHaveClass(channel)
+        for (const part of parts) expect(notice.textContent).toContain(part)
+        expect(notice.textContent).toContain(NOTICES[channel].body.split('\n')[0])
+        expect(notice.textContent).not.toMatch(/\b(prod|production|test)\b/i)
+    })
+
+    it('states the rules before the fixed guide', async () => {
+        render(<RoomApp/>)
+        const rules = await screen.findByRole('heading', {name: 'Before you change a key'})
+        const guide = screen.getByRole('heading', {name: 'Working the incident'})
         expect(rules.compareDocumentPosition(guide) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
         expect(screen.getByText(RULES[0])).toBeInTheDocument()
         expect(screen.getAllByRole('heading', {level: 3}).map((h) => h.textContent))
@@ -101,7 +119,7 @@ describe('room', () => {
         const first = render(<RoomApp/>)
         expect(await screen.findByText('Indexing the logs…')).toBeInTheDocument()
         expect(screen.queryByRole('link', {name: /Flagged activity/})).not.toBeInTheDocument()
-        expect(screen.getByText('The logs for this ticket are still being indexed.')).toBeInTheDocument()
+        expect(screen.getByText('The logs for this incident are still being indexed.')).toBeInTheDocument()
         first.unmount()
         current = status({})
         render(<RoomApp/>)
@@ -112,12 +130,12 @@ describe('room', () => {
         expect(screen.getByRole('link', {name: /^Key console/})).toHaveAttribute('href', '/console/')
     })
 
-    it('waits for a ticket before the incident', async () => {
-        current = status({phase: 'baseline', ticket: null, logs_ready: false, verification: undefined})
+    it('waits for a report before the incident', async () => {
+        current = status({phase: 'baseline', notice: null, logs_ready: false, verification: undefined})
         render(<RoomApp/>)
-        expect(await screen.findByRole('heading', {level: 1, name: 'No ticket yet'})).toBeInTheDocument()
+        expect(await screen.findByRole('heading', {level: 1, name: 'Nothing reported yet'})).toBeInTheDocument()
         expect(screen.getByRole('button', {name: /Get a hint/})).toBeDisabled()
-        expect(screen.getAllByText('Waiting for a ticket').length).toBeGreaterThan(0)
+        expect(screen.getAllByText('Waiting for a report').length).toBeGreaterThan(0)
     })
 
     it('shows service health and hints one at a time', async () => {
@@ -143,7 +161,7 @@ describe('room', () => {
         expect(await screen.findByRole('heading', {name: 'Ended before a fix'})).toBeInTheDocument()
         expect(calls.some((call) => call.path === '/api/end' && call.method === 'POST')).toBe(true)
         expect(screen.getByText('You made no key changes.')).toBeInTheDocument()
-        expect(screen.queryByRole('heading', {name: 'Working the ticket'})).not.toBeInTheDocument()
+        expect(screen.queryByRole('heading', {name: 'Working the incident'})).not.toBeInTheDocument()
     })
 
     it('explains a wrong-key failure and names the key', async () => {
@@ -155,7 +173,7 @@ describe('room', () => {
         expect(screen.getByText('A key that was not exposed was revoked.')).toBeInTheDocument()
         expect(screen.getByText('Not exposed')).toBeInTheDocument()
         expect(screen.getByText(/verbose trace \(trace_0123456789\) printed full keys/)).toBeInTheDocument()
-        expect(screen.getByText(/North Quay's account/)).toBeInTheDocument()
+        expect(screen.getByText(/approve a \$2,000\.00 credit on North Quay's account\./)).toBeInTheDocument()
         expect(screen.getByText('evt-grant')).toBeInTheDocument()
         expect(screen.getByText('No client lost access.')).toBeInTheDocument()
     })

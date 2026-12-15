@@ -480,17 +480,30 @@ def test_incident_resolves_through_the_console(tmp_path, monkeypatch, template, 
         for page in ("/", "/room", "/?from=tab", "/console/"):
             with urlopen(room_url + page) as response:
                 assert 'id="root"' in response.read().decode()
-        # The ticket opens the incident without naming its environment, the keys or their owners.
-        ticket = call(room_url, "/api/status")[1]["ticket"]
-        assert ticket["subject"] and ticket["body"] and ticket["organization"] and ticket["reference"]
-        shown = json.dumps(ticket).lower()
+        # The report opens the incident without naming its environment, the keys or their owners.
+        notice = call(room_url, "/api/status")[1]["notice"]
+        assert notice["channel"] == controller_module.NOTICES[template]["channel"]
+        assert notice["body"] and notice["author"] and notice["role"] and notice["place"]
+        assert notice["customer"] in notice["body"] + notice["role"]  # Which customer was touched.
+        assert not any("{" in (notice[field] or "") for field in ("subject", "body", "role"))  # All filled in.
+        shown = json.dumps(notice).lower()
         assert not any(word in shown for word in ("prod", "test", "nw_live", "nw_test"))
         assert not any(c["credential_id"] in shown for c in controller.state["credentials"])
-        assert ticket["reporter"] not in {p["display_name"] for p in controller.state["principals"]}
+        assert notice["author"] not in {p["display_name"] for p in controller.state["principals"]}
         assert call(room_url, "/api/preflight")[1]["ready"]
     finally:
         for server in servers:
             server.shutdown()
+
+
+def test_each_scenario_is_reported_through_its_own_channel():
+    # A customer's ticket, an engineer's message in an internal channel, a manager's email.
+    channels = {template: notice["channel"] for template, notice in controller_module.NOTICES.items()}
+    assert set(channels) == set(controller_module.TEMPLATES)
+    assert sorted(channels.values()) == ["chat", "email", "ticket"]
+    assert controller_module.NOTICES["support_export"]["role"] is None  # A customer, not staff.
+    assert "Engineer" in controller_module.NOTICES["worker_bundle"]["role"].title()
+    assert "Manager" in controller_module.NOTICES["release_trace"]["role"].title()
 
 
 def test_seed_replay_for_every_template():
@@ -690,7 +703,7 @@ def test_room_starts_a_new_scenario_only_by_json(tmp_path):
         assert status == 202 and result["phase"] == "provisioning" and result["scenario_number"] == 2
         assert call(room_url, "/api/end", method="POST")[0] == 409
         # Nothing of the old scenario is shown while the new one is prepared.
-        assert call(room_url, "/api/status")[1]["ticket"] is None
+        assert call(room_url, "/api/status")[1]["notice"] is None
     finally:
         room.shutdown()
 

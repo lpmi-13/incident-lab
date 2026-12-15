@@ -17,15 +17,15 @@ export function Rules({rules}: {rules: string[]}) {
     )
 }
 
-/** The same three steps for every ticket: a guide to the work, not a tracker of it. */
+/** The same three steps for every incident: a guide to the work, not a tracker of it. */
 export function Guide({instruction, logsHref}: {instruction: string; logsHref: string | null}) {
     return (
         <section className="guide" aria-labelledby="guide-title">
-            <h2 id="guide-title">Working the ticket</h2>
+            <h2 id="guide-title">Working the incident</h2>
             <ol>
                 <li>
                     <h3>Investigate</h3>
-                    <p className="guide-aim">Find the requests behind the ticket.</p>
+                    <p className="guide-aim">Find the requests behind the report.</p>
                     <p>
                         {instruction}{' '}
                         {logsHref
