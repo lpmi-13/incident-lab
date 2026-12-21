@@ -5,7 +5,7 @@ import {room} from '../lib/api'
 import {formatRelative} from '../lib/format'
 import type {Preflight, RoomStatus} from '../lib/types'
 import {Debrief} from './Debrief'
-import {Guide, Rules} from './Guide'
+import {Guide} from './Guide'
 import {Notice} from './Notice'
 import {summarize} from './text'
 
@@ -130,49 +130,68 @@ export function RoomApp() {
                     {status?.debrief ? (
                         <Debrief debrief={status.debrief} customer={status.notice?.customer ?? null}
                                  onNewScenario={() => setDialog('new')} busy={busy || phase === 'provisioning'}/>
-                    ) : status && (
-                        <>
-                            <Rules rules={status.rules}/>
-                            <Guide instruction={status.lead.instruction} logsHref={flagged} ciUrl={status.ci_url}/>
-                        </>
+                    ) : null}
+                    <section className="toolkit" aria-labelledby="tools-title">
+                        <h2 id="tools-title">Investigation tools</h2>
+                        <div className="tool-grid">
+                            {flagged ? (
+                                <a className="tool" href={flagged} target="_blank" rel="noopener">
+                                    <ScrollText size={22} aria-hidden="true"/>
+                                    <span><strong>Flagged activity</strong><span>The log search for this report</span></span>
+                                    <ExternalLink size={15} className="external" aria-label="opens in a new tab"/>
+                                </a>
+                            ) : (
+                                <div className="tool disabled" aria-disabled="true">
+                                    <ScrollText size={22} aria-hidden="true"/>
+                                    <span><strong>Flagged activity</strong><span>{phase === 'incident' ? 'Indexing the logs…' : 'Opens when a report arrives'}</span></span>
+                                </div>
+                            )}
+                            <a className="tool" href="/console/" target="_blank" rel="noopener">
+                                <KeyRound size={22} aria-hidden="true"/>
+                                <span><strong>Key console</strong><span>Find, roll and revoke keys</span></span>
+                                <ExternalLink size={15} className="external" aria-label="opens in a new tab"/>
+                            </a>
+                            {status?.ci_url ? (
+                                <a className="tool" href={status.ci_url} target="_blank" rel="noopener">
+                                    <Workflow size={22} aria-hidden="true"/>
+                                    <span><strong>CI</strong><span>Pipelines, their runs and secrets</span></span>
+                                    <ExternalLink size={15} className="external" aria-label="opens in a new tab"/>
+                                </a>
+                            ) : (
+                                <div className="tool disabled" aria-disabled="true">
+                                    <Workflow size={22} aria-hidden="true"/>
+                                    <span><strong>CI</strong><span>Unavailable in this scenario</span></span>
+                                </div>
+                            )}
+                            <div className="tool static">
+                                <SquareTerminal size={22} aria-hidden="true"/>
+                                <span><strong>Terminal</strong><span>Use the edge-01 tab for command line tools</span></span>
+                            </div>
+                        </div>
+                    </section>
+                    {status && !status.debrief && (
+                        <section className="hint-panel" aria-labelledby="hints-title">
+                            <div className="hint-panel-head">
+                                <div>
+                                    <h2 id="hints-title">Hints</h2>
+                                    <p>Reveal guidance as you investigate the report.</p>
+                                </div>
+                                {hints.length < HINTS ? (
+                                    <button type="button" className="button" onClick={nextHint} disabled={phase !== 'incident'}>
+                                        <CircleHelp size={14} aria-hidden="true"/>Get a hint ({hints.length + 1} of {HINTS})
+                                    </button>
+                                ) : <p className="muted">That's every hint.</p>}
+                            </div>
+                            {hints.length > 0 && <Guide instruction={status.lead.instruction} logsHref={flagged}
+                                                        ciUrl={status.ci_url} hints={hints} rules={status.rules}/>}
+                        </section>
                     )}
                     <p className="room-footnote">
                         All identities, keys, traffic and addresses in this exercise are synthetic and stay inside the playground.
                     </p>
                 </main>
 
-                <aside className="room-rail" aria-label="Tools and status">
-                    <section className="rail-panel" aria-labelledby="tools-title">
-                        <h2 id="tools-title">Tools</h2>
-                        {flagged ? (
-                            <a className="tool" href={flagged} target="_blank" rel="noopener">
-                                <ScrollText size={16} aria-hidden="true"/>
-                                <span><strong>Flagged activity</strong><span>The log search for this report</span></span>
-                                <ExternalLink size={13} className="external" aria-label="opens in a new tab"/>
-                            </a>
-                        ) : (
-                            <div className="tool disabled" aria-disabled="true">
-                                <ScrollText size={16} aria-hidden="true"/>
-                                <span><strong>Flagged activity</strong><span>{phase === 'incident' ? 'Indexing the logs…' : 'Opens when a report arrives'}</span></span>
-                            </div>
-                        )}
-                        <a className="tool" href="/console/" target="_blank" rel="noopener">
-                            <KeyRound size={16} aria-hidden="true"/>
-                            <span><strong>Key console</strong><span>Find, roll and revoke keys</span></span>
-                            <ExternalLink size={13} className="external" aria-label="opens in a new tab"/>
-                        </a>
-                        {status?.ci_url && (
-                            <a className="tool" href={status.ci_url} target="_blank" rel="noopener">
-                                <Workflow size={16} aria-hidden="true"/>
-                                <span><strong>CI</strong><span>Pipelines, their runs and secrets</span></span>
-                                <ExternalLink size={13} className="external" aria-label="opens in a new tab"/>
-                            </a>
-                        )}
-                        <div className="tool static">
-                            <SquareTerminal size={16} aria-hidden="true"/>
-                            <span><strong>Terminal</strong><span>The edge-01 tab: kubectl, systemctl, curl and sha256sum</span></span>
-                        </div>
-                    </section>
+                <aside className="room-rail" aria-label="Incident status and session">
 
                     {summary && (
                         <section className={'rail-panel outcome ' + summary.tone} aria-labelledby="outcome-title" aria-live="polite">
@@ -198,16 +217,6 @@ export function RoomApp() {
                         )}
                         {health && <p className="muted small">Checked {formatRelative(health.at)}</p>}
                     </section>
-
-                    {!status?.debrief && <section className="rail-panel" aria-labelledby="hints-title">
-                        <h2 id="hints-title">Hints</h2>
-                        {hints.length > 0 && <ol className="hints">{hints.map((hint) => <li key={hint}>{hint}</li>)}</ol>}
-                        {hints.length < HINTS ? (
-                            <button type="button" className="button" onClick={nextHint} disabled={phase !== 'incident'}>
-                                <CircleHelp size={14} aria-hidden="true"/>Get a hint ({hints.length + 1} of {HINTS})
-                            </button>
-                        ) : <p className="muted">That's every hint.</p>}
-                    </section>}
 
                     <section className="rail-panel" aria-labelledby="session-title">
                         <h2 id="session-title">Session</h2>

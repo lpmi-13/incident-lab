@@ -1,4 +1,3 @@
-import {ShieldAlert} from 'lucide-react'
 import {CopyField} from '../components/CopyField'
 
 const HASH = `printf '%s' "$KEY" | sha256sum`
@@ -9,27 +8,19 @@ const EDIT = 'sudoedit FILE'
 const UNIT_RESTART = 'sudo systemctl restart SERVICE@ENV'
 const JOURNAL = 'journalctl -u SERVICE@ENV -n 20 --no-pager'
 
-export function Rules({rules}: {rules: string[]}) {
-    return (
-        <section className="rules" aria-labelledby="rules-title">
-            <ShieldAlert size={18} aria-hidden="true"/>
-            <div>
-                <h2 id="rules-title">Before you change a key</h2>
-                <ul>{rules.map((rule) => <li key={rule}>{rule}</li>)}</ul>
-            </div>
-        </section>
-    )
-}
-
-/** The same three steps for every incident: a guide to the work, not a tracker of it. */
-export function Guide({instruction, logsHref, ciUrl}: {instruction: string; logsHref: string | null; ciUrl: string | null}) {
+/** Reveal the guide one step at a time as the learner requests hints. */
+export function Guide({instruction, logsHref, ciUrl, hints, rules}: {
+    instruction: string; logsHref: string | null; ciUrl: string | null; hints: string[]; rules: string[]
+}) {
     return (
         <section className="guide" aria-labelledby="guide-title">
             <h2 id="guide-title">Working the incident</h2>
             <ol>
+                {hints.length >= 1 &&
                 <li>
                     <h3>Investigate</h3>
                     <p className="guide-aim">Find the requests behind the report.</p>
+                    <p className="scenario-hint">{hints[0]}</p>
                     <p>
                         {instruction}{' '}
                         {logsHref
@@ -40,10 +31,12 @@ export function Guide({instruction, logsHref, ciUrl}: {instruction: string; logs
                         Search a value to follow it, for example <code>request_id:"VALUE"</code> or{' '}
                         <code>key_hint:"VALUE"</code>. Routine privileged work and rejected requests are in the logs too.
                     </p>
-                </li>
+                </li>}
+                {hints.length >= 2 &&
                 <li>
                     <h3>Isolate</h3>
                     <p className="guide-aim">Find the exposed key.</p>
+                    <p className="scenario-hint">{hints[1]}</p>
                     <p>
                         The gateway line shows only the key's environment prefix and last four characters, and which
                         environment the request came through. Find where the full key leaked, and note whether that
@@ -55,10 +48,16 @@ export function Guide({instruction, logsHref, ciUrl}: {instruction: string; logs
                         Search for the hash in the <a href="/console/" target="_blank" rel="noopener">key console</a>. It
                         matches exactly one key. Owners hold several keys, with the same names in production and test.
                     </p>
-                </li>
+                </li>}
+                {hints.length >= 3 &&
                 <li>
                     <h3>Remediate</h3>
                     <p className="guide-aim">Replace the key without cutting off the client that uses it.</p>
+                    <p className="scenario-hint">{hints[2]}</p>
+                    <div className="hint-rules">
+                        <strong>Keep in mind</strong>
+                        <ul>{rules.map((rule) => <li key={rule}>{rule}</li>)}</ul>
+                    </div>
                     <p>
                         Roll the key in the console and choose when the old key stops working. The new key is shown
                         once. Then give it to whatever uses the old key, the way that workload reads it. In the
@@ -96,7 +95,7 @@ export function Guide({instruction, logsHref, ciUrl}: {instruction: string; logs
                         When the console shows the new key in use, revoke the old key. The Room checks the result on
                         its own.
                     </p>
-                </li>
+                </li>}
             </ol>
         </section>
     )

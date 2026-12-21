@@ -106,14 +106,18 @@ describe('room', () => {
         expect(notice.textContent).not.toMatch(/\b(prod|production|test)\b/i)
     })
 
-    it('states the rules before the fixed guide', async () => {
+    it('starts with the report and four separate tools, without the solution guide', async () => {
         render(<RoomApp/>)
-        const rules = await screen.findByRole('heading', {name: 'Before you change a key'})
-        const guide = screen.getByRole('heading', {name: 'Working the incident'})
-        expect(rules.compareDocumentPosition(guide) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-        expect(screen.getByText(RULES[0])).toBeInTheDocument()
-        expect(screen.getAllByRole('heading', {level: 3}).map((h) => h.textContent))
-            .toEqual(['Investigate', 'Isolate', 'Remediate'])
+        const report = await screen.findByRole('heading', {level: 1, name: NOTICES.email.subject!})
+        const tools = screen.getByRole('heading', {name: 'Investigation tools'}).closest('section')!
+        expect(report.compareDocumentPosition(tools) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+        expect(within(tools).getAllByRole('link')).toHaveLength(3)
+        expect(tools.querySelectorAll('.tool')).toHaveLength(4)
+        expect(within(tools).getByText('Terminal')).toBeInTheDocument()
+        expect(screen.queryByRole('heading', {name: 'Before you change a key'})).not.toBeInTheDocument()
+        expect(screen.queryByRole('heading', {name: 'Working the incident'})).not.toBeInTheDocument()
+        expect(screen.queryByText(RULES[0])).not.toBeInTheDocument()
+        expect(screen.queryByDisplayValue('systemctl cat SERVICE@ENV')).not.toBeInTheDocument()
     })
 
     it('opens the flagged log search only once the logs are indexed', async () => {
@@ -146,10 +150,16 @@ describe('room', () => {
         expect(screen.getByText(', failing')).toBeInTheDocument()
         fireEvent.click(screen.getByRole('button', {name: 'Get a hint (1 of 3)'}))
         expect(await screen.findByText('Hint number 1')).toBeInTheDocument()
+        expect(screen.getAllByRole('heading', {level: 3}).map((h) => h.textContent)).toEqual(['Investigate'])
+        expect(screen.queryByText(RULES[0])).not.toBeInTheDocument()
         fireEvent.click(screen.getByRole('button', {name: 'Get a hint (2 of 3)'}))
         expect(await screen.findByText('Hint number 2')).toBeInTheDocument()
+        expect(screen.getAllByRole('heading', {level: 3}).map((h) => h.textContent)).toEqual(['Investigate', 'Isolate'])
         fireEvent.click(screen.getByRole('button', {name: 'Get a hint (3 of 3)'}))
         expect(await screen.findByText("That's every hint.")).toBeInTheDocument()
+        expect(screen.getAllByRole('heading', {level: 3}).map((h) => h.textContent))
+            .toEqual(['Investigate', 'Isolate', 'Remediate'])
+        expect(screen.getByText(RULES[0])).toBeInTheDocument()
         expect(calls.filter((call) => call.path === '/api/hint').map((call) => call.headers['X-Hint-Tier']))
             .toEqual(['1', '2', '3'])
     })
@@ -227,7 +237,14 @@ describe('room', () => {
 
     it('guides each kind of workload and links to the CI', async () => {
         const first = render(<RoomApp/>)
+        await screen.findByRole('button', {name: 'Get a hint (1 of 3)'})
+        fireEvent.click(screen.getByRole('button', {name: 'Get a hint (1 of 3)'}))
+        await screen.findByText('Hint number 1')
+        fireEvent.click(screen.getByRole('button', {name: 'Get a hint (2 of 3)'}))
+        await screen.findByText('Hint number 2')
+        fireEvent.click(screen.getByRole('button', {name: 'Get a hint (3 of 3)'}))
         const guide = (await screen.findByRole('heading', {name: 'Working the incident'})).closest('section')!
+        await within(guide).findByText('Hint number 3')
         expect(guide.textContent).toContain('note whether that copy is still there for others to read')
         expect([...guide.querySelectorAll('dt')].map((term) => term.textContent))
             .toEqual(['A Kubernetes service', 'A service on edge-01', 'A CI pipeline'])
@@ -240,9 +257,9 @@ describe('room', () => {
         first.unmount()
         current = status({ci_url: null})
         render(<RoomApp/>)
-        await screen.findByRole('heading', {name: 'Working the incident'})
+        await screen.findByText('Unavailable in this scenario')
         expect(screen.queryByRole('link', {name: /Pipelines, their runs and secrets/})).not.toBeInTheDocument()
-        expect(screen.queryByRole('link', {name: 'CI'})).not.toBeInTheDocument()
+        expect(screen.queryByRole('heading', {name: 'Working the incident'})).not.toBeInTheDocument()
     })
 
     it('starts a new scenario and clears the hints', async () => {
