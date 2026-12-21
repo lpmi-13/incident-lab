@@ -2,6 +2,25 @@
 
 A closed-world incident response lab for a five-VM iximiuz Labs `flexbox` playground. The current scenario covers credential triage through Support export, Worker bundle, and Release trace variants; the lab name and infrastructure can also host other incident types. The repository is private build source. The five GHCR rootfs packages must be publicly readable so iximiuz can boot them, while the playground remains owner-only. The build scripts do not publish automatically.
 
+## Local UI development
+
+From the repository root, install the UI dependencies once and start Vite:
+
+```bash
+npm --prefix ui ci
+npm --prefix ui run dev
+```
+
+Open `http://localhost:5173/` for the Room or `http://localhost:5173/console/` for the key console. Vite reloads UI changes as you edit; no image build or push is needed.
+
+For real scenario data, keep an existing playground run open and forward its Room API in another terminal (replace `RUN_ID` with the run's ID):
+
+```bash
+labctl port-forward RUN_ID -m edge-01 -L 127.0.0.1:8080:ops-01:8080
+```
+
+Vite proxies `/api` to `127.0.0.1:8080`. Without a running controller, the pages still load but show unavailable data. Actions in the local UI affect the forwarded playground run.
+
 ## Local checks
 
 `make check` compiles the Python runtime, and type-checks and tests the browser app in `ui/` (the Room and the key console) (run `npm --prefix ui ci` once first). `make ui` builds the app into `ui/dist` for a local controller (`UI_DIR=ui/dist`); the ops image builds its own copy. Integration tests require a disposable PostgreSQL 18 database:
