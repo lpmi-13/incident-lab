@@ -154,7 +154,7 @@ def make_scenario(seed: bytes, template="support_export", two_key=False, env="pr
             candidates = [add_key(f"{workload}key{j}", pid, workload + (" primary" if j == 0 else " standby"),
                                   ["catalog:read"], key_env_name) for j in range(2)]
             bindings[key_env_name][workload] = candidates[bound]
-    # Each template fixes a causal path and the kind of workload whose key leaks; seed-derived
+    # Each template fixes a causal path and the kind of workload whose key is exposed; seed-derived
     # IDs, names and environment vary. Only the worker bundle can expose two keys.
     if template == "support_export":
         target_ids = [bindings[env][DAEMON]]
@@ -171,7 +171,7 @@ def make_scenario(seed: bytes, template="support_export", two_key=False, env="pr
         target_ids = [bindings[env][PIPELINE]]
         privilege_scopes = ["credits:write"]
         operation = "credit"
-    # The retired samples live in the incident's environment, beside the leaked keys.
+    # The retired samples live in the incident's environment, beside the exposed keys.
     add_key("expired", principals[0]["principal_id"], "old diagnostic", ["catalog:read"], env,
             expires_at=(utcnow() - timedelta(days=1)).isoformat())
     add_key("revoked", principals[1]["principal_id"], "retired backup", ["catalog:read"], env,
@@ -294,21 +294,21 @@ def choose_clue(seed: str, template: str, with_object: bool) -> str:
 HINTS = {
     "support_export": [
         "Several callers export data. Read the caller's name in each line: whose job has nothing to do with exports?",
-        "Take the request ID of one odd export and search for it across every stream. What does the gateway's line say about where the request came from?",
-        "That source did something else just before its first export: it downloaded a diagnostic capture. Read the same path yourself with curl from the edge-01 terminal. Whose request was captured?",
-        "The capture's User-Agent names the service that sent the request. It runs on edge-01 under systemd, and its unit says which file holds its key. The prior sample in the capture has already expired.",
+        "Take the request ID of one odd export and search for it across every stream. What does the gateway's line say about where the request came from, and which key it used?",
+        "Search for everything that source sent: how many keys did it use? Then search for the key ID on its own. Who else is using that key, and what would happen to them if you revoked it now?",
+        "The key's owner is a service on edge-01. It runs under systemd, and its unit says which file holds its key. It still needs a working key, so give it the new one before you revoke the old one.",
     ],
     "worker_bundle": [
         "Compare row counts with the routine exports. The caller may look ordinary: what about its request is not?",
-        "Take the request ID of one oversized export and search for it across every stream. Does it come from the same source as that caller's routine requests?",
-        "That source did something else just before its first export: it downloaded a support bundle. Read the same path yourself with curl from the edge-01 terminal, and count the keys in it.",
-        "The bundle names each key by the service that uses it. Check every key in it: more than one may still work, and the prior sample has expired. Each service reads its key from a Kubernetes Secret.",
+        "Take the request ID of one oversized export and search for it across every stream. Which key did it use, and does it come from the same source as that key's routine requests?",
+        "Search for everything that source sent, not only the exports. Did it use more than one key?",
+        "Every key that source used successfully is exposed, and each one still has a service depending on it. Each service reads its key from a Kubernetes Secret.",
     ],
     "release_trace": [
         "Several callers approve credits. Compare the amounts, then read the caller's name: is approving credits its job?",
-        "Take the request ID of one odd credit and search for it across every stream. What does the gateway's line say about where the request came from?",
-        "That source did something else just before its first credit: it downloaded a CI run's log. Open the same run in CI. Which step printed something it shouldn't have?",
-        "The debug step printed the key base64-encoded, so decode it before you hash it. The pipeline reads its key from a repository secret when each run starts.",
+        "Take the request ID of one odd credit and search for it across every stream. What does the gateway's line say about where the request came from, and which key it used?",
+        "Search for everything that source did, in every stream. Just before its first credit it downloaded a CI run's log. Open the same run in CI. Which step printed something it shouldn't have?",
+        "The key's owner is a pipeline, which reads its key from a repository secret when each run starts. Don't re-run the run that leaked the key: it would print the new one too.",
     ],
 }
 
@@ -341,11 +341,11 @@ def key_status(row, now=None):
 
 
 def console_row(row):
-    """A key as the console shows it: its hash and metadata, never the key or any part of it."""
+    """A key as the console shows it: its ID and metadata, never the key, its hash or any part of it."""
     return {"credential_id": row["credential_id"], "owner": row["display_name"],
             "kind": row["kind"], "name": row["name"], "env": row["env"],
-            "key_hash": row["key_hash"], "scopes": list(row["scopes"]),
-            "status": key_status(row), "replaces_id": row.get("replaces_id"),
+            "scopes": list(row["scopes"]), "status": key_status(row),
+            "replaces_id": row.get("replaces_id"),
             **{field: iso(row.get(field)) for field in
                ("created_at", "last_used_at", "expires_at", "revoked_at")}}
 
@@ -369,7 +369,7 @@ class Controller:
     ci = None
     daemons = False
 
-    def __init__(self, *, app_url, auth_url, edge_url, diagnostics_url, admin_token, state_path,
+    def __init__(self, *, app_url, auth_url, edge_url, edge_agent_url, admin_token, state_path,
                  baseline_seconds=0, retry_seconds=30, stable_seconds=15, log_url=None,
                  kubeconfig=None, template="support_export", two_key=False, seed=None,
                  log_storage=None, log_service="victoria-logs", manifest_dir=None,
@@ -378,7 +378,7 @@ class Controller:
         # app_url is the production business API and edge_url the production gateway listener;
         # the test_ pair is the test environment's. auth_url is the key service both share.
         self.app_url, self.auth_url = app_url, auth_url
-        self.edge_url, self.diagnostics_url = edge_url, diagnostics_url
+        self.edge_url, self.edge_agent_url = edge_url, edge_agent_url
         self.app_urls = {"prod": app_url, "test": test_app_url or app_url}
         self.edge_urls = {"prod": edge_url, "test": test_edge_url or edge_url}
         self.admin_token = admin_token
@@ -485,8 +485,7 @@ class Controller:
             bindings.append({"apiVersion": "v1", "kind": "Secret",
                              "metadata": {"name": service + "-key", "namespace": env},
                              "type": "Opaque",
-                             # Only what the client needs: no key ID, so finding the key's
-                             # record still takes its hash.
+                             # Only what the client needs.
                              "stringData": {"api_key": key["secret"], "tenant_id": tenant}})
         # Apply rather than patch, so a binding deleted during the last scenario is recreated.
         self.kubectl("apply", "-f", "-", stdin=json.dumps(
@@ -504,7 +503,7 @@ class Controller:
         """Write the daemon's environment file for each environment on edge-01 and restart it."""
         data = {env: {"api_key": self.key(cid)["secret"], "tenant_id": self.tenant_of(cid)}
                 for env, _, cid in self.bound({"systemd"})}
-        status, _, _ = call(self.diagnostics_url, "/internal/bindings/" + DAEMON, method="PUT",
+        status, _, _ = call(self.edge_agent_url, "/internal/bindings/" + DAEMON, method="PUT",
                             token=self.admin_token, data=data)
         if status != 200:
             raise RuntimeError(f"daemon binding failed: HTTP {status}")
@@ -524,7 +523,6 @@ class Controller:
         """Install the saved scenario. Every step is idempotent, so a failure is retried whole."""
         reset = bool(self.state.get("reset"))
         if reset:
-            self.clear_scenario_artifacts()
             self.restore_workloads()
         status, _, _ = call(self.auth_url, "/internal/bootstrap", method="POST", token=self.admin_token,
                             data={**{k: self.state[k] for k in ("principals", "credentials")},
@@ -547,12 +545,6 @@ class Controller:
         self.state["phase"] = "ready"
         self.state.pop("reset", None)
         self.save()
-
-    def clear_scenario_artifacts(self):
-        status, _, _ = call(self.diagnostics_url, "/internal/artifacts", method="DELETE",
-                            token=self.admin_token)
-        if status != 200:
-            raise RuntimeError("artifact cleanup failed")
 
     def restore_workloads(self):
         # Undo learner changes to the platform and client Deployments (deleted, scaled, edited).
@@ -638,11 +630,17 @@ class Controller:
     def evidence_indexed(self):
         evidence = self.state["evidence"]
         context = self.state.get("context_event_ids", [])
-        if not context or not all(evidence.get(name) for name in ("action", "leak", "privilege")):
+        # Only the pipeline's leak leaves a trace. How the other keys got out is not known.
+        logged = ["action"]
+        if len(self.state["target_ids"]) > 1:
+            logged.append("second_action")
+        if self.state["template"] == "release_trace":
+            logged.append("leak")
+        if not context or not all(evidence.get(name) for name in (*logged, "privilege")):
             return False
         # Scope grants are key lifecycle events: the key service keeps them in its own audit
         # (key_events) and never ships them to the shared index, so they are not waited on here.
-        event_ids = [*context, evidence["action"], evidence["leak"]]
+        event_ids = [*context, *(evidence[name] for name in logged)]
         return all(self.log_seen(event_id, "event_id") for event_id in event_ids)
 
     def seed_context(self):
@@ -676,7 +674,7 @@ class Controller:
         checks["key_api"] = call(self.auth_url, "/healthz")[0] == 200
         checks["business_api"] = all(call(url, "/healthz")[0] == 200
                                      for url in dict.fromkeys(self.app_urls.values()))
-        checks["diagnostics"] = call(self.diagnostics_url, "/healthz")[0] == 200
+        checks["edge_agent"] = call(self.edge_agent_url, "/healthz")[0] == 200
         journeys = []
         for env in ENVS:
             sample = next(c for c in self.state["credentials"] if c.get("env", "prod") == env
@@ -849,16 +847,9 @@ class Controller:
         except (URLError, OSError):
             pass
 
-    def artifact_label(self, credential_id):
-        # Leaks name keys the way configuration does, never by key ID: the record takes a hash.
-        service = self.binding_of(credential_id)[1]
-        return service.upper() + "_API_KEY" if service else "DEPLOY_API_KEY"
-
     def trigger(self):
         if self.state["template"] == "release_trace":
             self.leak_pipeline_run()
-        else:
-            self.leak_artifact()
         # The first request comes before the report, which may quote its ID or time.
         self.attack()
         self.state["clue"] = self.clue()
@@ -866,41 +857,6 @@ class Controller:
         self.state["incident_at"] = utcnow().isoformat()
         self.state["logs_ready"] = self.evidence_indexed()
         self.save()
-
-    def leak_artifact(self):
-        """A diagnostic capture or support bundle with the key in it, published on the gateway's
-        diagnostics endpoint, and the attacker's download of it."""
-        target_ids = self.state["target_ids"]
-        template = self.state["template"]
-        artifact_id = {"support_export": "capture_", "worker_bundle": "bundle_"}[template] + uuid.uuid4().hex[:10]
-        if template == "support_export":
-            content = (f"Diagnostic request capture {artifact_id}\n"
-                       f"GET /v1/catalog\n"
-                       f"User-Agent: {DAEMON}/2.4\n"
-                       f"Authorization: Bearer {self.key(target_ids[0])['secret']}\n"
-                       f"X-Request-ID: {uuid.uuid4().hex}\n")
-        else:
-            content = "Support bundle " + artifact_id + "\n" + "\n".join(
-                f"{self.artifact_label(cid)}={self.key(cid)['secret']}" for cid in target_ids) + "\n"
-        # The seeded expired key, not one still inside a grace period after a roll.
-        expired_sample = next(c for c in self.state["credentials"] if c.get("expires_at")
-                              and datetime.fromisoformat(c["expires_at"]) <= utcnow())
-        content += f"Prior expired sample: {expired_sample['secret']}\n"
-        # The artifact belongs to the incident's environment; its access events say so.
-        status, _, _ = call(self.diagnostics_url, "/internal/artifacts/" + artifact_id,
-                            method="PUT", token=self.admin_token,
-                            data={"content": content, "env": self.state.get("env", "prod")})
-        if status != 200:
-            raise RuntimeError("artifact creation failed")
-        status, leak, headers = call(self.edge_url, "/diagnostics/" + artifact_id,
-                                     request_id=uuid.uuid4().hex, client_label=self.state["source_label"])
-        if status != 200:
-            raise RuntimeError("artifact acquisition failed")
-        self.state["evidence"]["leak"] = headers.get("X-Event-ID") or headers.get("X-Event-Id")
-        self.state["artifact_id"] = artifact_id
-        self.state["leak"] = {"kind": "capture" if template == "support_export" else "bundle",
-                              "env": self.state.get("env", "prod"), "artifact_id": artifact_id,
-                              "path": "/diagnostics/" + artifact_id}
 
     def leak_pipeline_run(self):
         """The colleague runs the pipeline with debugging on, which prints its key base64-encoded,
@@ -943,29 +899,35 @@ class Controller:
                               "path": f"/ci/{ci_module.REPO}/actions/runs/{run['number']}"}
 
     def attack(self):
-        target = self.key(self.state["target_ids"][0])
-        operation = self.state["operation"]
+        """The attacker uses every key they hold, all from one source. The first key's request is
+        the one that gets reported; a second key's is there for whoever looks at the source."""
+        first, *others = self.state["target_ids"]
+        self.use_exposed_key(first, self.state["operation"], "action")
+        for cid in others:
+            self.use_exposed_key(cid, "credit", "second_action")
+        self.save()
+
+    def use_exposed_key(self, credential_id, operation, evidence):
+        target = self.key(credential_id)
         path = "/v1/exports" if operation == "export" else "/v1/credits"
-        tenant_id = next(p["tenant_id"] for p in self.state["principals"]
-                         if p["principal_id"] == target["principal_id"])
-        data = {"tenant_id": tenant_id}
-        if self.state["template"] == "worker_bundle":
-            data["row_count"] = 50000
+        data = {"tenant_id": self.tenant_of(credential_id)}
         if operation == "credit":
             data["amount_cents"] = 200000
+        elif self.state["template"] == "worker_bundle":
+            data["row_count"] = 50000
         started = utcnow().isoformat()
         try:
             status, result, _ = call(self.edge_for(target["secret"]), path, method="POST", data=data,
-                                      secret=target["secret"], request_id=uuid.uuid4().hex,
-                                      client_label=self.state["source_label"])
+                                     secret=target["secret"], request_id=uuid.uuid4().hex,
+                                     client_label=self.state["source_label"])
         except (URLError, OSError):
             status, result = 0, {}
         self.state["attack_count"] += 1
         if status == 200:
             self.state["last_attack_success"] = utcnow().isoformat()
-            self.state["evidence"].setdefault("action", result["event_id"])
-            self.state.setdefault("first_attack", {"object_id": result["id"], "at": started})
-        self.save()
+            self.state["evidence"].setdefault(evidence, result["event_id"])
+            if evidence == "action":
+                self.state.setdefault("first_attack", {"object_id": result["id"], "at": started})
 
     # Key console: the learner's only way to change keys. Every change goes to the key service
     # as the learner, so its audit records who did what.
@@ -1085,7 +1047,7 @@ class Controller:
     def daemon_binding_uses(self, env, expected_hash):
         """True if the daemon's environment file on edge-01 holds the key with this hash. The
         agent there reports the hash only; the key never leaves the host."""
-        status, result, _ = call(self.diagnostics_url, f"/internal/bindings/{DAEMON}/{env}",
+        status, result, _ = call(self.edge_agent_url, f"/internal/bindings/{DAEMON}/{env}",
                                  token=self.admin_token)
         return status == 200 and result.get("key_sha256") == expected_hash
 
@@ -1358,12 +1320,13 @@ class Controller:
         }
 
     def describe_leak(self):
-        """Where the key leaked, for the debrief. For the pipeline, also whether the leaking run
-        was re-run after the learner's first key change, which would print the new key too."""
-        leak = dict(self.state.get("leak") or {})
-        if leak.get("kind") == "ci_run":
-            leak["rerun_printed_key"] = False
-        if leak.get("kind") == "ci_run" and self.ci and self.state.get("learner_acted_at"):
+        """Where the pipeline's key leaked, for the debrief, and whether the leaking run was re-run
+        after the learner's first key change, which would print the new key too. None for the
+        other scenarios, where nothing shows how the key got out."""
+        if not self.state.get("leak"):
+            return None
+        leak = {**self.state["leak"], "rerun_printed_key": False}
+        if self.ci and self.state.get("learner_acted_at"):
             try:
                 acted = datetime.fromisoformat(self.state["learner_acted_at"])
                 run = next((r for r in self.ci.runs(leak["env"]) if r["number"] == leak["run"]), None)
@@ -1433,7 +1396,6 @@ class Controller:
                                  "incident_at": self.state["incident_at"],
                                  "finished_at": self.state.get("completed_at"),
                                  "attack_requests": self.state.get("attack_count", 0),
-                                 "artifact_id": self.state.get("artifact_id"),
                                  "leak": summary.get("leak") or self.state.get("leak"),
                                  "evidence": self.state["evidence"],
                                  "simulated_source": "All attacker traffic and addresses were simulated inside this playground."}
@@ -1601,7 +1563,7 @@ def main():
         env=os.environ.get("TARGET_ENV", "prod"),
         auth_url=os.environ.get("AUTH_URL", "http://app-01:30081"),
         edge_url=os.environ.get("EDGE_URL", "http://edge-01"),
-        diagnostics_url=os.environ.get("DIAGNOSTICS_URL", "http://edge-01:8090"),
+        edge_agent_url=os.environ.get("EDGE_AGENT_URL", "http://edge-01:8090"),
         admin_token=os.environ["LAB_ADMIN_TOKEN"],
         state_path=os.environ.get("STATE_PATH", "/var/lib/incident-lab/private.json"),
         baseline_seconds=int(os.environ.get("BASELINE_SECONDS", "0")),

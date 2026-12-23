@@ -42,8 +42,6 @@ def test_keys_are_stored_only_as_their_sha256(store):
     roster = store.roster()
     assert {r["key_hash"] for r in roster} == {expected, key_hash(SPARE)}
     assert LIVE not in dumps(roster)
-    # The learner's route to a record: hash the leaked value, then search for it.
-    assert [r["credential_id"] for r in store.roster(hashed=expected)] == ["cred_a"]
 
 
 def test_generated_and_seeded_keys_share_one_format():
@@ -59,16 +57,17 @@ def test_verify_reports_unkey_style_codes(store):
               {"credential_id": "cred_exp", "secret": "nw_live_" + "D" * 32,
                "expires_at": "2026-01-01T00:00:00+00:00"},
               {"credential_id": "cred_test", "secret": TEST_KEY})
-    code, identity = store.verify(LIVE, "prod")
-    assert code == "VALID" and identity == {"principal_id": "p1", "tenant_id": "t1", "env": "prod",
-                                            "scopes": ["catalog:read", "orders:write"]}
-    assert store.verify("", "prod") == ("MISSING", None)
-    assert store.verify("nw_live_" + "Z" * 32, "prod") == ("NOT_FOUND", None)
-    assert store.verify(SPARE, "prod") == ("REVOKED", None)
-    assert store.verify("nw_live_" + "D" * 32, "prod") == ("EXPIRED", None)
+    code, key_id, identity = store.verify(LIVE, "prod")
+    assert (code, key_id) == ("VALID", "cred_a") and identity == {
+        "principal_id": "p1", "tenant_id": "t1", "env": "prod", "scopes": ["catalog:read", "orders:write"]}
+    assert store.verify("", "prod") == ("MISSING", None, None)
+    assert store.verify("nw_live_" + "Z" * 32, "prod") == ("NOT_FOUND", None, None)
+    # A rejected key that is on record is still named, so the gateway log can show who tried it.
+    assert store.verify(SPARE, "prod") == ("REVOKED", "cred_old", None)
+    assert store.verify("nw_live_" + "D" * 32, "prod") == ("EXPIRED", "cred_exp", None)
     # The production gateway rejects test keys, and the test gateway rejects production keys.
-    assert store.verify(TEST_KEY, "prod") == ("WRONG_ENVIRONMENT", None)
-    assert store.verify(LIVE, "test") == ("WRONG_ENVIRONMENT", None)
+    assert store.verify(TEST_KEY, "prod") == ("WRONG_ENVIRONMENT", "cred_test", None)
+    assert store.verify(LIVE, "test") == ("WRONG_ENVIRONMENT", "cred_a", None)
     assert store.verify(TEST_KEY, "test")[0] == "VALID"
     used = {r["credential_id"]: r["last_used_at"] for r in store.roster()}
     assert used["cred_a"] and used["cred_test"] and not used["cred_old"] and not used["cred_exp"]
@@ -80,14 +79,14 @@ def test_roll_with_grace_keeps_the_old_key_until_it_expires(store):
     rolled = store.roll("cred_a", "roll1", LEARNER, grace_seconds=3600)
     assert rolled["replaces_id"] == "cred_a" and rolled["key"].startswith("nw_live_")
     assert store.verify(LIVE, "prod")[0] == "VALID"  # Still inside its grace period.
-    code, identity = store.verify(rolled["key"], "prod")
-    assert code == "VALID" and identity["scopes"] == ["catalog:read", "exports:write"]
+    code, key_id, identity = store.verify(rolled["key"], "prod")
+    assert (code, key_id) == ("VALID", rolled["credential_id"]) and identity["scopes"] == ["catalog:read", "exports:write"]
     new_row = store.roster(rolled["credential_id"])[0]
     assert new_row["name"] == "laptop" and new_row["env"] == "prod" and new_row["replaces_id"] == "cred_a"
     assert new_row["expires_at"] is None and new_row["key_hash"] == key_hash(rolled["key"])
     # A second roll with no grace ends the old key's grace at once.
     store.roll("cred_a", "roll2", LEARNER, grace_seconds=0)
-    assert store.verify(LIVE, "prod") == ("EXPIRED", None)
+    assert store.verify(LIVE, "prod") == ("EXPIRED", "cred_a", None)
     assert store.roster("cred_a")[0]["state"] == "active"  # Expired by its grace, not revoked.
 
 
@@ -110,7 +109,7 @@ def test_revoked_key_can_be_rolled_to_repair_it(store):
         store.revoke("cred_a", "revoke2", LEARNER)
     rolled = store.roll("cred_a", "repair1", LEARNER, grace_seconds=600)
     assert store.verify(rolled["key"], "prod")[0] == "VALID"
-    assert store.verify(LIVE, "prod") == ("REVOKED", None)
+    assert store.verify(LIVE, "prod") == ("REVOKED", "cred_a", None)
     assert store.roster("cred_a")[0]["expires_at"] is None  # Grace never revives a revoked key.
 
 
@@ -140,7 +139,7 @@ def test_bootstrap_replaces_the_world_only_when_asked(store):
         store.bootstrap({**world({"credential_id": "cred_b", "secret": SPARE, "env": "test"}),
                          "replace": True}, "bootstrap2")
     store.bootstrap({**world({"credential_id": "cred_b", "secret": SPARE}), "replace": True}, "bootstrap3")
-    assert store.verify(LIVE, "prod") == ("NOT_FOUND", None)
+    assert store.verify(LIVE, "prod") == ("NOT_FOUND", None, None)
     assert [r["credential_id"] for r in store.roster()] == ["cred_b"]
     assert [e["event"] for e in store.events("cred_a")] == []
 
@@ -164,16 +163,18 @@ def test_http_contract_for_the_gateway_and_the_console():
             assert response.headers["X-Auth-Result"] == "VALID"
             assert response.headers["X-Principal-ID"] == "p1" and response.headers["X-Tenant-ID"] == "t1"
             assert response.headers["X-Scopes"] == "catalog:read"
-            assert "cred_a" not in json.dumps(dict(response.headers)) + response.read().decode()
+            # The key's ID is for the gateway's log; the key itself is never sent back.
+            assert response.headers["X-Key-ID"] == "cred_a"
+            assert LIVE not in json.dumps(dict(response.headers)) + response.read().decode()
         request = Request(url + "/v1/verify", headers={"Authorization": "Bearer " + SPARE,
                                                        "X-Gateway-Env": "prod"})
         with pytest.raises(HTTPError) as error:
             urlopen(request)
         assert error.value.code == 401 and error.value.headers["X-Auth-Result"] == "NOT_FOUND"
+        assert error.value.headers["X-Key-ID"] == "-"
 
         assert call(url, "/v1/keys")[0] == 403
-        assert call(url, "/v1/keys?hash=" + key_hash(LIVE), token=token)[1]["keys"][0]["credential_id"] == "cred_a"
-        assert call(url, "/v1/keys?hash=abc", token=token)[0] == 400
+        assert [k["credential_id"] for k in call(url, "/v1/keys", token=token)[1]["keys"]] == ["cred_a"]
         assert call(url, "/v1/keys/cred_missing", token=token)[0] == 404
         # Changes need an actor, and an engineer needs a name.
         assert call(url, "/v1/keys/cred_a/roll", method="POST", token=token, data={})[0] == 400

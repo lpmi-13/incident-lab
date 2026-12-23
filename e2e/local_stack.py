@@ -13,7 +13,6 @@ only disposable Docker containers and stops them in a finally block.
 
 import argparse
 import base64
-import hashlib
 import json
 import re
 import subprocess
@@ -82,30 +81,29 @@ def wait_for(url, seconds=40):
 
 
 def check_gateway_log(state):
-    """The real Nginx gateway logs a redacted key and the auth verdict, never a full key."""
+    """The real Nginx gateway logs each key's ID and the auth verdict, never any part of a key."""
     lines = [json.loads(line) for line in
              docker("exec", PREFIX + "edge", "cat", "/var/log/nginx/access.log").splitlines()]
-    target = next(c for c in state["credentials"] if c["credential_id"] == state["target_ids"][0])
-    hint = PREFIX_BY_ENV[state["env"]] + "..." + target["secret"][-4:]
-    attacker = [line for line in lines if line["source_label"] == state["source_label"]]
-    attack = [line for line in attacker if line["path"].startswith("/v1/")]
-    assert attack and all(line["key_hint"] == hint for line in attack), attack[:2]
-    if state.get("artifact_id"):  # The attacker's download of the leak, under the same label.
-        assert any(line["path"] == "/diagnostics/" + state["artifact_id"] for line in attacker)
+    target_id = state["target_ids"][0]
+    attack = [line for line in lines if line["source_label"] == state["source_label"]]
+    assert {line["key_id"] for line in attack} == set(state["target_ids"]), attack[:2]
+    # The exposed key's own client used it too, from another source.
+    assert any(line["key_id"] == target_id and line["source_label"] != state["source_label"] for line in lines)
     # Each line sums itself up for the log browser, source included.
     assert all(line["message"] == f"{line['method']} {line['path']} {line['outcome']} from {line['source_label']}"
                for line in lines)
     # The attacker used the incident's own environment listener.
     assert {line["env"] for line in attack} == {state["env"]}
-    assert any(line["key_hint"] == hint and line["auth_result"] == "REVOKED" for line in lines)
-    # Both environments carry traffic, and each line's key prefix matches its listener.
+    assert any(line["key_id"] == target_id and line["auth_result"] == "REVOKED" for line in lines)
+    # Both environments carry traffic, and each accepted key belongs to its listener.
     assert {line["env"] for line in lines} == {"prod", "test"}
-    assert all(line["key_hint"].startswith(PREFIX_BY_ENV[line["env"]])
+    key_env = {c["credential_id"]: c["env"] for c in state["credentials"]}
+    assert all(line["env"] == key_env.get(line["key_id"], line["env"])
                for line in lines if line["auth_result"] in ("VALID", "REVOKED"))
+    assert all(line["key_id"].startswith("cred_") for line in lines if line["auth_result"] == "VALID")
     secrets = [c["secret"] for c in state["credentials"]]
     raw = json.dumps(lines)
-    assert not any(secret in raw for secret in secrets)
-    assert not any(c["credential_id"] in raw for c in state["credentials"])
+    assert not any(secret in raw or secret[8:] in raw for secret in secrets) and "nw_" not in raw
     # Neither service puts a key, or the key ID behind a business call, on its own output.
     app_output = docker("logs", PREFIX + "app")
     assert not any(secret in app_output for secret in secrets)
@@ -171,13 +169,14 @@ def remediate_daemon(state, record, env):
 
 
 def remediate_pipeline(state, record, env):
-    """Decode the key from the public run log, roll it, edit the repository secret in the CI's
+    """Check that the public run log holds the key, roll it, edit the repository secret in the CI's
     web UI and re-run a scheduled run, as the learner would."""
     leak = state["leak"]
     log = ci_page(f"/platform/billing-jobs/actions/runs/{leak['run']}/jobs/0/attempt/1/logs")
     encoded = re.search(r"API key fingerprint: (\S+)", log).group(1)
     leaked = base64.b64decode(encoded).decode()
-    assert hashlib.sha256(leaked.encode()).hexdigest() == record["key_hash"] and leaked not in log
+    target = next(c for c in state["credentials"] if c["credential_id"] == record["credential_id"])
+    assert leaked == target["secret"] and leaked not in log
     rolled = get(ROOM + "/api/console/keys/" + record["credential_id"] + "/roll", method="POST",
                  payload={"grace_seconds": 300})[1]
     secrets_page = ci_page("/platform/billing-jobs/settings/actions/secrets")
@@ -233,11 +232,10 @@ def main():
         wait_for("http://127.0.0.1:53080/healthz")
         wait_for("http://127.0.0.1:53081/healthz")
         edge_command = ("export PYTHONPATH=/opt/incident-lab; "
-                        "python3 -m lab.diagnostics & exec nginx -g 'daemon off;'")
+                        "python3 -m lab.edge_agent & exec nginx -g 'daemon off;'")
         start("edge", "--network", NETWORK, "--network-alias", "edge-01",
               "-p", "127.0.0.1:58080:80", "-p", "127.0.0.1:58088:8080", "--user", "root",
               "-e", "LAB_ADMIN_TOKEN=" + CREDS["admin_token"],
-              "-e", "ARTIFACT_DIR=/tmp/cil-diagnostics",
               "-v", str(ROOT / "e2e/systemctl-shim.sh") + ":/usr/local/bin/systemctl:ro",
               "--entrypoint", "/bin/bash",
               "ghcr.io/lpmi-13/incident-lab-edge-rootfs:dev", "-lc", edge_command)
@@ -259,7 +257,7 @@ def main():
               "-e", "EDGE_URL=http://edge-01",
               "-e", "TEST_APP_URL=http://app-01:30082", "-e", "TEST_EDGE_URL=http://edge-01:8080",
               "-e", "TARGET_ENV=" + target_env, "-e", "TEMPLATE=" + template,
-              "-e", "DIAGNOSTICS_URL=http://edge-01:8090",
+              "-e", "EDGE_AGENT_URL=http://edge-01:8090",
               "-e", "LAB_ADMIN_TOKEN=" + CREDS["admin_token"], "-e", "KUBECONFIG=",
               "-e", "LOG_URL=", "-e", "LOG_STORAGE_PATH=", "-e", "MANIFEST_DIR=",
               "-e", "PORT=8081", "-e", "STATE_PATH=/tmp/cil-private.json",
@@ -298,12 +296,11 @@ def main():
             raise RuntimeError("incident did not start")
         state = json.loads(docker("exec", PREFIX + "ops", "cat", "/tmp/cil-private.json"))
         assert state["env"] == target_env and state["template"] == template
-        assert state["evidence"]["action"] and state["evidence"]["leak"]
+        assert state["evidence"]["action"]
         if template == "support_export":
-            # The diagnostics endpoint exists on the production listener only.
-            assert edge_status("/diagnostics/" + state["artifact_id"], env="test") == 404
+            assert "leak" not in state and edge_status("/diagnostics/") == 404  # Only the API is served.
         else:
-            assert state["leak"]["kind"] == "ci_run" and state["leak"]["env"] == target_env
+            assert state["evidence"]["leak"] and state["leak"]["kind"] == "ci_run" and state["leak"]["env"] == target_env
         try:  # The evidence form is gone: the outcome comes from what the learner changes.
             get("http://127.0.0.1:58081/api/submit", method="POST", payload={})
             raise AssertionError("the evidence form still answers")
@@ -320,13 +317,13 @@ def main():
         # Its clue is the seed's pick; an ID it quotes is the attacker's first export or credit.
         assert state["clue"] and state["first_attack"]["object_id"]
         assert (state["first_attack"]["object_id"] in notice["body"]) == (state["clue"] == "object")
-        # The key console finds the leaked key's record by its hash and acts as the learner.
+        # The key console finds the exposed key's record by its ID and acts as the learner.
         target = next(c for c in state["credentials"] if c["credential_id"] == state["target_ids"][0])
         listing = get("http://127.0.0.1:58081/api/console/keys")[1]
-        assert target["secret"] not in json.dumps(listing)
+        assert target["secret"] not in json.dumps(listing) and "key_hash" not in json.dumps(listing)
         record = next(row for row in listing["keys"]
-                      if row["key_hash"] == hashlib.sha256(target["secret"].encode()).hexdigest())
-        assert record["credential_id"] == target["credential_id"] and record["env"] == target_env
+                      if row["credential_id"] == target["credential_id"])
+        assert record["env"] == target_env
         assert record["kind"] == "service" and record["status"] == "active"
         key_path = "http://127.0.0.1:58081/api/console/keys/" + record["credential_id"]
         remediate = remediate_daemon if template == "support_export" else remediate_pipeline
@@ -358,21 +355,19 @@ def main():
         assert sorted(a["action"] for a in debrief["actions"]) == ["revoked", "rolled"]
         assert all(a["on_compromised_key"] for a in debrief["actions"]) and debrief["disruption"] == []
         assert debrief["clue"] == state["clue"]
-        assert debrief["leak"]["kind"] == ("capture" if template == "support_export" else "ci_run")
+        assert (debrief["leak"] or {}).get("kind") == (None if template == "support_export" else "ci_run")
         # The evaluator never sends a key; this call, like a learner's check, logs the rejection.
         assert edge_status("/v1/whoami", target["secret"], target_env) == 401
         time.sleep(1)
         check_gateway_log(state)
 
-        # Infinite play: a new scenario replaces the identity world and artifacts in place.
+        # Infinite play: a new scenario replaces the identity world in place.
         bystanders = {env: next(c for c in state["credentials"] if c["env"] == env
                                 and c["credential_id"] not in state["target_ids"]
                                 and c.get("state", "active") == "active" and not c.get("expires_at"))
                       for env in ("prod", "test")}
         for env, bystander in bystanders.items():
             assert edge_status("/v1/whoami", bystander["secret"], env) == 200
-        if state.get("artifact_id"):
-            assert edge_status("/diagnostics/" + state["artifact_id"]) == 200
         daemon_file = docker("exec", PREFIX + "edge", "cat", "/etc/partner-sync/prod.env")
         status, queued = get("http://127.0.0.1:58081/api/scenarios", method="POST", payload={})
         assert status == 202 and queued["phase"] == "provisioning" and queued["scenario_number"] == 2
@@ -388,10 +383,6 @@ def main():
         assert fresh["seed"] != state["seed"] and fresh["scenario_number"] == 2
         for env, bystander in bystanders.items():
             assert edge_status("/v1/whoami", bystander["secret"], env) == 401
-        if state.get("artifact_id"):
-            assert edge_status("/diagnostics/" + state["artifact_id"]) == 404
-        if fresh.get("artifact_id"):
-            assert edge_status("/diagnostics/" + fresh["artifact_id"]) == 200
         # The daemon has its new keys, and the pipeline's repository starts again from nothing.
         assert docker("exec", PREFIX + "edge", "cat", "/etc/partner-sync/prod.env") != daemon_file
         if fresh["template"] != "release_trace":
@@ -415,8 +406,8 @@ def main():
         assert status["outcome"]["reason"] == "wrong_key"
         assert status["outcome"]["detail"]["credential_id"] == twin["credential_id"]
         assert status["debrief"]["actions"][0]["on_compromised_key"] is False
-        print("Local stack passed: Room, both gateway listeners and their redacted log, the " + template +
-              " leak, real attack in " + target_env + ", key console roll and revoke, the " +
+        print("Local stack passed: Room, both gateway listeners and their key-ID log, the " + template +
+              " scenario, real attack in " + target_env + ", key console roll and revoke, the " +
               ("daemon's file and restart" if template == "support_export" else "pipeline's secret and re-run") +
               ", resolved debrief, and a new " + fresh["env"] + " " + fresh["template"] +
               " scenario in place that fails on a wrong key")

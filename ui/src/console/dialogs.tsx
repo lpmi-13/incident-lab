@@ -3,19 +3,19 @@ import {useState} from 'react'
 import {ModalOverlay} from '../components/ModalOverlay'
 import {CopyField} from '../components/CopyField'
 import {ApiError, api} from '../lib/api'
-import {ENV_LABEL, GRACE_LABEL, formatRelative, hashPrefix} from '../lib/format'
+import {ENV_LABEL, GRACE_LABEL, formatRelative} from '../lib/format'
 import type {KeyRow, RolledKey} from '../lib/types'
 
 const RULE = 'Only change keys that were exposed. Rolling or revoking any other key, in either environment, ends the exercise.'
 
-/** Which key an action is about to touch: environment, owner, key name and the start of its hash. */
+/** Which key an action is about to touch: environment, owner, key name and ID. */
 export function KeyIdentity({row}: {row: KeyRow}) {
     return (
         <dl className={'key-identity ' + row.env}>
             <div><dt>Environment</dt><dd><span className={'env-tag ' + row.env}>{ENV_LABEL[row.env]}</span></dd></div>
             <div><dt>Owner</dt><dd>{row.owner}</dd></div>
             <div><dt>Key name</dt><dd>{row.name}</dd></div>
-            <div><dt>SHA-256</dt><dd className="mono">{hashPrefix(row.key_hash)}…</dd></div>
+            <div><dt>Key ID</dt><dd className="mono">{row.credential_id}</dd></div>
         </dl>
     )
 }
@@ -134,7 +134,7 @@ export function NewKeyPanel({row, rolled, onClose}: {row: KeyRow; rolled: Rolled
         <ModalOverlay onClose={onClose} dismissible={false}>
             <div className="modal new-key">
                 <h2>New key for {row.owner}</h2>
-                <p>Copy it now. This is the only time the console shows it; it keeps only the key's hash.</p>
+                <p>Copy it now. This is the only time the console shows it.</p>
                 <CopyField value={rolled.key} label="New key"/>
                 <dl className="facts compact">
                     <dt>New key ID</dt>

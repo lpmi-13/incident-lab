@@ -102,8 +102,6 @@ export function KeyInspector({row, rows, actionsEnabled, onClose, onSelect, onRo
                             <dd><DateTime value={row.created_at}/></dd>
                             <dt>Key ID</dt>
                             <dd className="mono">{row.credential_id}</dd>
-                            <dt>SHA-256</dt>
-                            <dd className="mono hash">{row.key_hash}</dd>
                             {row.replaces_id && <>
                                 <dt>Replaces</dt>
                                 <dd><button type="button" className="link mono" onClick={() => onSelect(row.replaces_id!)}>{row.replaces_id}</button></dd>

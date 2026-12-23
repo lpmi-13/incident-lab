@@ -101,9 +101,10 @@ class Store:
                     "credentials": len(payload["credentials"])}
 
     def verify(self, key, gateway_env):
-        """Return Unkey-style (code, identity). Only VALID carries an identity."""
+        """Return Unkey-style (code, key ID, identity). Only VALID carries an identity. A key that
+        is on record has its ID returned even when it is rejected, so its use can be traced."""
         if not key:
-            return "MISSING", None
+            return "MISSING", None, None
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute("""SELECT c.credential_id,c.principal_id,c.env,c.state,
                 c.expires_at IS NOT NULL AND c.expires_at <= now() AS expired,
@@ -111,21 +112,22 @@ class Store:
                 WHERE c.key_hash=%s""", (key_hash(key),))
             row = cur.fetchone()
             if not row:
-                return "NOT_FOUND", None
+                return "NOT_FOUND", None, None
             if row["state"] == "revoked":
-                return "REVOKED", None
+                return "REVOKED", row["credential_id"], None
             if row["expired"]:
-                return "EXPIRED", None
+                return "EXPIRED", row["credential_id"], None
             if row["env"] != gateway_env:
-                return "WRONG_ENVIRONMENT", None
+                return "WRONG_ENVIRONMENT", row["credential_id"], None
             cur.execute("UPDATE credentials SET last_used_at=now() WHERE credential_id=%s",
                         (row["credential_id"],))
             cur.execute("SELECT scope FROM grants WHERE credential_id=%s ORDER BY scope",
                         (row["credential_id"],))
-            return "VALID", {"principal_id": row["principal_id"], "tenant_id": row["tenant_id"],
-                             "env": row["env"], "scopes": [r["scope"] for r in cur.fetchall()]}
+            return "VALID", row["credential_id"], {
+                "principal_id": row["principal_id"], "tenant_id": row["tenant_id"],
+                "env": row["env"], "scopes": [r["scope"] for r in cur.fetchall()]}
 
-    def roster(self, credential_id=None, hashed=None, env=None):
+    def roster(self, credential_id=None, env=None):
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute("""SELECT c.credential_id,c.principal_id,p.display_name,p.kind,p.tenant_id,
                 c.name,c.env,c.key_hash,c.created_at,c.last_used_at,c.expires_at,c.state,
@@ -135,10 +137,9 @@ class Store:
                 FROM credentials c JOIN principals p USING (principal_id)
                 LEFT JOIN grants g USING (credential_id)
                 WHERE (%(id)s::text IS NULL OR c.credential_id=%(id)s)
-                  AND (%(hash)s::text IS NULL OR c.key_hash=%(hash)s)
                   AND (%(env)s::text IS NULL OR c.env=%(env)s)
                 GROUP BY c.credential_id,p.principal_id ORDER BY p.display_name,c.name,c.created_at""",
-                {"id": credential_id, "hash": hashed, "env": env})
+                {"id": credential_id, "env": env})
             return cur.fetchall()
 
     def events(self, credential_id=None, actor_kind=None):
@@ -258,12 +259,14 @@ class Handler(JSONHandler):
         if gateway_env not in ENV_PREFIX:
             return self.respond(400, {"error": "unknown gateway environment"}, request_id)
         key = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-        code, identity = self.store.verify(key, gateway_env)
+        code, key_id, identity = self.store.verify(key, gateway_env)
+        # The gateway logs the key's ID, never the key.
+        logged = {"X-Auth-Result": code, "X-Key-ID": key_id or "-"}
         if not identity:
             return self.respond(HTTPStatus.UNAUTHORIZED, {"valid": False, "code": code}, request_id,
-                                {"X-Auth-Result": code})
+                                logged)
         return self.respond(200, {"valid": True, "code": code}, request_id, {
-            "X-Auth-Result": code, "X-Principal-ID": identity["principal_id"],
+            **logged, "X-Principal-ID": identity["principal_id"],
             "X-Tenant-ID": identity["tenant_id"], "X-Scopes": ",".join(identity["scopes"]),
             "X-Key-Env": identity["env"]})
 
@@ -277,15 +280,10 @@ class Handler(JSONHandler):
                                                       request_id, self.actor()), request_id)
         if path == "/v1/keys" and method == "GET":
             query = parse_qs(url.query)
-            hashed = query.get("hash", [None])[0]
-            if hashed is not None:
-                hashed = hashed.strip().lower()
-                if not re.fullmatch(r"[0-9a-f]{64}", hashed):
-                    raise ValueError("hash must be 64 hex characters")
             env = query.get("env", [None])[0]
             if env is not None and env not in ENV_PREFIX:
                 raise ValueError("env must be prod or test")
-            return self.respond(200, {"keys": self.store.roster(hashed=hashed, env=env)}, request_id)
+            return self.respond(200, {"keys": self.store.roster(env=env)}, request_id)
         if path == "/v1/events" and method == "GET":
             # Every key's history by one kind of actor: how the evaluator sees the learner's actions.
             actor_kind = parse_qs(url.query).get("actor_kind", [None])[0]

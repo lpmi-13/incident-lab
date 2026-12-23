@@ -12,7 +12,7 @@ import pytest
 
 from lab import ci, sync_daemon
 from lab.controller import call
-from lab.diagnostics import Handler as DiagnosticsHandler, bound_key
+from lab.edge_agent import Handler as AgentHandler, bound_key
 from tests.helpers import serve
 
 
@@ -22,13 +22,12 @@ TEST_KEY = "nw_test_" + "T" * 32
 
 @pytest.fixture
 def agent(tmp_path):
-    DiagnosticsHandler.directory = tmp_path / "diagnostics"
-    DiagnosticsHandler.admin_token = "private-test-token"
-    DiagnosticsHandler.binding_dir = tmp_path / "etc"
+    AgentHandler.admin_token = "private-test-token"
+    AgentHandler.binding_dir = tmp_path / "etc"
     restarts = tmp_path / "restarts"
     # Each "restart" appends the unit's name, as systemctl would restart it.
-    DiagnosticsHandler.restart = ("sh", "-c", f'echo "$0" >>{restarts}')
-    server, url = serve(DiagnosticsHandler)
+    AgentHandler.restart = ("sh", "-c", f'echo "$0" >>{restarts}')
+    server, url = serve(AgentHandler)
     yield url, tmp_path / "etc" / "partner-sync", restarts
     server.shutdown()
 

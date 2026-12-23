@@ -14,7 +14,7 @@ ADD --checksum=sha256:c04487523e7aa7d1493f7808174c899db93d7a9cf57531420cd76b9bd4
 # The platform CI's runner, in host mode: jobs run on edge-01 as the ci-runner user.
 ADD --checksum=sha256:47f061e07a783f9e7f324b510616ef0d8fe74a69acf60b48be1d27284a2383aa \
     https://code.forgejo.org/forgejo/runner/releases/download/v13.3.0/forgejo-runner-13.3.0-linux-amd64.xz /tmp/forgejo-runner.xz
-COPY lab/__init__.py lab/diagnostics.py lab/log_forwarder.py /opt/incident-lab/lab/
+COPY lab/__init__.py lab/edge_agent.py lab/log_forwarder.py /opt/incident-lab/lab/
 COPY --chmod=755 lab/sync_daemon.py /usr/local/bin/partner-sync
 COPY rootfs/edge/ /
 COPY .build/edge.env /etc/incident-lab/edge.env
@@ -27,12 +27,12 @@ RUN set -eu; chmod 0600 /etc/incident-lab/edge.env /etc/incident-lab/ci-runner.e
     rm /tmp/forgejo-runner.xz; \
     useradd --system --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin partner-sync; \
     useradd --system --home-dir /var/lib/forgejo-runner --create-home --shell /bin/bash ci-runner; \
-    install -d -m 0755 /var/log/incident-lab /var/lib/incident-lab /etc/partner-sync; \
+    install -d -m 0755 /var/log/incident-lab /etc/partner-sync; \
     install -D -m 0600 /etc/incident-lab/kubeconfig /root/.kube/config; \
     install -D -m 0600 -o laborant -g laborant /etc/incident-lab/kubeconfig /home/laborant/.kube/config; \
     rm -f /etc/nginx/sites-enabled/default; \
     ln -s /etc/nginx/sites-available/incident-lab /etc/nginx/sites-enabled/incident-lab; \
-    systemctl enable nginx incident-diagnostics incident-log-forwarder forgejo-runner \
+    systemctl enable nginx incident-edge-agent incident-log-forwarder forgejo-runner \
         partner-sync@prod partner-sync@test
 USER laborant
 ENV HOME=/home/laborant

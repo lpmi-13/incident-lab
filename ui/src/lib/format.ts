@@ -29,10 +29,6 @@ export function formatRelative(value: string | null | undefined, now = Date.now(
     return seconds < 0 ? phrase + ' ago' : 'in ' + phrase
 }
 
-export function hashPrefix(hash: string, length = 12): string {
-    return hash.slice(0, length)
-}
-
 /** Answers "When should the old key stop working?" */
 export const GRACE_LABEL = (seconds: number | null): string => {
     if (seconds === null) return 'When I revoke it'

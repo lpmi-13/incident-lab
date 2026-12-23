@@ -3,13 +3,12 @@ import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import type {KeyRow} from '../lib/types'
 import {ConsoleApp} from './ConsoleApp'
 
-const HASH = 'ab12cd34ef56' + '0'.repeat(52)
 const NEW_KEY = 'nw_test_' + 'N'.repeat(32)
 
 function row(overrides: Partial<KeyRow>): KeyRow {
     return {
         credential_id: 'cred_' + '1'.repeat(16), owner: 'Quinn Patel', kind: 'human', name: 'on-call 2',
-        env: 'prod', key_hash: '9'.repeat(64), scopes: ['catalog:read'], status: 'active', replaces_id: null,
+        env: 'prod', scopes: ['catalog:read'], status: 'active', replaces_id: null,
         created_at: '2026-12-15T09:00:00.000Z', last_used_at: null, expires_at: null, revoked_at: null,
         ...overrides,
     }
@@ -17,10 +16,10 @@ function row(overrides: Partial<KeyRow>): KeyRow {
 
 const ROWS = [
     row({}),
-    row({credential_id: 'cred_' + '2'.repeat(16), env: 'test', key_hash: HASH, owner: 'export worker',
+    row({credential_id: 'cred_' + '2'.repeat(16), env: 'test', owner: 'export worker',
         kind: 'service', name: 'export primary'}),
     row({credential_id: 'cred_' + '3'.repeat(16), status: 'expired', name: 'old diagnostic',
-        expires_at: '2026-12-14T09:00:00.000Z', key_hash: '7'.repeat(64)}),
+        expires_at: '2026-12-14T09:00:00.000Z'}),
 ]
 
 let posts: Array<{path: string; body: unknown}>
@@ -71,16 +70,16 @@ describe('key console', () => {
         expect(within(cell.closest('tr')!).getByText('Expired')).toBeInTheDocument()
     })
 
-    it('finds a hash that belongs to the other environment', async () => {
+    it('finds a key ID that belongs to the other environment', async () => {
         render(<ConsoleApp/>)
         await screen.findByText('on-call 2')
-        fireEvent.change(screen.getByLabelText('Search keys'), {target: {value: HASH}})
+        fireEvent.change(screen.getByLabelText('Search keys'), {target: {value: 'cred_' + '2'.repeat(16)}})
         expect(await screen.findByText(/One key in test matches/)).toBeInTheDocument()
         fireEvent.click(screen.getByRole('button', {name: 'Show test keys'}))
         expect(await screen.findByText('export worker')).toBeInTheDocument()
     })
 
-    it('names environment, owner, key name and hash prefix before revoking', async () => {
+    it('names environment, owner, key name and key ID before revoking', async () => {
         render(<ConsoleApp/>)
         fireEvent.click(await screen.findByText('on-call 2'))
         fireEvent.click(await screen.findByRole('button', {name: 'Revoke key'}))
@@ -88,7 +87,7 @@ describe('key console', () => {
         expect(dialog).toHaveTextContent('Production')
         expect(dialog).toHaveTextContent('Quinn Patel')
         expect(dialog).toHaveTextContent('on-call 2')
-        expect(dialog).toHaveTextContent('999999999999…')
+        expect(dialog).toHaveTextContent('cred_' + '1'.repeat(16))
         expect(dialog).toHaveTextContent('ends the exercise')
         expect(posts).toEqual([])
         fireEvent.click(within(dialog).getByRole('button', {name: 'Revoke key'}))

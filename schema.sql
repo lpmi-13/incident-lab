@@ -16,8 +16,8 @@ CREATE TABLE IF NOT EXISTS principals (
     tenant_id text NOT NULL
 );
 
--- A key is stored only as the hex SHA-256 of its value, so whoever holds a key can find its
--- record with `printf '%s' "$KEY" | sha256sum`.
+-- A key is stored only as the hex SHA-256 of its value. People and logs refer to it by its
+-- credential_id, which is not a secret.
 CREATE TABLE IF NOT EXISTS credentials (
     credential_id text PRIMARY KEY,
     principal_id text NOT NULL REFERENCES principals(principal_id),

@@ -142,11 +142,6 @@
     margin: 0;
 }
 
-.facts .hash {
-    font-size: 12px;
-    line-height: 1.6;
-}
-
 .facts.compact {
     gap: 6px 14px;
 }

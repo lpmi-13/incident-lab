@@ -44,7 +44,7 @@ const DEBRIEF: Debrief = {
                kind: 'human', at: '2026-12-15T10:42:00.000Z', action: 'revoked', grace_seconds: null,
                on_compromised_key: false}],
     disruption: [], incident_at: '2026-12-15T10:30:00.000Z', finished_at: '2026-12-15T10:42:05.000Z',
-    attack_requests: 7, artifact_id: null,
+    attack_requests: 7,
     leak: {kind: 'ci_run', env: 'prod', run: 3, workflow: 'Billing reconcile (prod)', step: 'Check credentials',
            by: 'Quinn Patel', path: '/ci/platform/billing-jobs/actions/runs/3', rerun_printed_key: false},
     evidence: {action: 'evt-action', leak: 'evt-leak', privilege: ['evt-grant']},
@@ -203,7 +203,7 @@ describe('room', () => {
                           debrief: {...DEBRIEF, outcome: {result: 'resolved', reason: null, detail: null}},
                           verification: undefined})
         const first = render(<RoomApp/>)
-        expect(await screen.findByRole('heading', {name: 'Where the key leaked'})).toBeInTheDocument()
+        expect(await screen.findByRole('heading', {name: 'How the key leaked'})).toBeInTheDocument()
         expect(screen.getByText(/The log of run 3 of \u201cBilling reconcile \(prod\)\u201d still shows the old key/))
             .toBeInTheDocument()
         expect(screen.getByText(/its \u201cCheck credentials\u201d step/)).toBeInTheDocument()
@@ -219,17 +219,37 @@ describe('room', () => {
         expect(await screen.findByText(/Run 3 was run again after the key changed, so its log now shows the new key too\./))
             .toBeInTheDocument()
         second.unmount()
-        const capture = {kind: 'capture' as const, env: 'prod' as const, artifact_id: 'capture_0123456789',
-                         path: '/diagnostics/capture_0123456789'}
         current = status({phase: 'complete', outcome: {result: 'resolved', reason: null, detail: null},
-                          debrief: {...DEBRIEF, template: 'support_export', artifact_id: 'capture_0123456789',
-                                    outcome: {result: 'resolved', reason: null, detail: null}, leak: capture},
+                          debrief: {...DEBRIEF, template: 'support_export', leak: null,
+                                    outcome: {result: 'resolved', reason: null, detail: null}},
                           verification: undefined})
         render(<RoomApp/>)
-        expect(await screen.findByText(/The diagnostic capture is still served at \/diagnostics\/capture_0123456789/))
-            .toBeInTheDocument()
-        expect(screen.getByText(/partner-sync daemon's requests/)).toBeInTheDocument()
+        expect(await screen.findByText(/The logs don't show how the key got out/)).toBeInTheDocument()
+        expect(screen.getByText(/had the partner-sync daemon's key/)).toBeInTheDocument()
         expect(screen.queryByRole('link', {name: /in CI/})).not.toBeInTheDocument()
+    })
+
+    it('shows the second key a source used', async () => {
+        const invoice = {credential_id: 'cred_' + '3'.repeat(16), owner: 'invoice worker', name: 'invoice primary',
+                         env: 'prod' as const, kind: 'service' as const}
+        const outcome = {result: 'resolved' as const, reason: null, detail: null}
+        current = status({phase: 'complete', outcome, verification: undefined,
+                          debrief: {...DEBRIEF, template: 'worker_bundle', outcome, leak: null,
+                                    compromised_keys: [...DEBRIEF.compromised_keys, invoice],
+                                    evidence: {action: 'evt-action', second_action: 'evt-second'}}})
+        render(<RoomApp/>)
+        expect(await screen.findByText(/they used the invoice service's key to approve/)).toBeInTheDocument()
+        expect(screen.getByText('evt-second')).toBeInTheDocument()
+        expect(screen.getByText(/7 requests with the exposed keys through/)).toBeInTheDocument()
+    })
+
+    it('draws the path of a request without naming the scenario', async () => {
+        render(<RoomApp/>)
+        const map = await screen.findByRole('img', {name: /The path of an API request/})
+        for (const part of ['API gateway', 'Key service', 'Business API', 'Gateway log', 'Audit log']) {
+            expect(map.textContent).toContain(part)
+        }
+        expect(map.textContent).not.toMatch(/partner-sync|billing-reconcile|leak/)
     })
 
     it('counts a pipeline outage in rejected runs', async () => {
@@ -257,7 +277,8 @@ describe('room', () => {
             fireEvent.click(screen.getByRole('button', {name: `Get a hint (${next} of 5)`}))
         }
         await within(guide).findByText('Hint number 5')
-        expect(guide.textContent).toContain('Note whether the leaked copy is still there for others to read')
+        expect(guide.textContent).toContain('list every key_id in the results')
+        expect(guide.textContent).not.toMatch(/sha256|hash/i)
         expect([...guide.querySelectorAll('dt')].map((term) => term.textContent))
             .toEqual(['A Kubernetes service', 'A service on edge-01', 'A CI pipeline'])
         for (const command of ['systemctl cat SERVICE@ENV', 'sudoedit FILE', 'sudo systemctl restart SERVICE@ENV',

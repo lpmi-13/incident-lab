@@ -28,6 +28,7 @@ export function Debrief({debrief, customer, onNewScenario, busy}: {
     const wrong = outcome.reason === 'wrong_key' ? outcome.detail as WrongKeyDetail : null
     const evidence = [
         {label: "The attacker's first request", ids: debrief.evidence.action ? [debrief.evidence.action] : []},
+        {label: 'Their first request with the second key', ids: debrief.evidence.second_action ? [debrief.evidence.second_action] : []},
         {label: 'The leak being read', ids: debrief.evidence.leak ? [debrief.evidence.leak] : []},
         {label: "The scope grant, in the key's audit", ids: debrief.evidence.privilege ?? []},
     ].filter((item) => item.ids.length)
@@ -46,19 +47,15 @@ export function Debrief({debrief, customer, onNewScenario, busy}: {
             <p>{story(debrief, customer)}</p>
             <p>
                 It happened in {ENV_WORD[debrief.env]}. The attacker sent {debrief.attack_requests} request
-                {debrief.attack_requests === 1 ? '' : 's'} with the exposed key through the {ENV_WORD[debrief.env]} gateway.
+                {debrief.attack_requests === 1 ? '' : 's'} with the exposed key{debrief.compromised_keys.length === 1 ? '' : 's'} through the {ENV_WORD[debrief.env]} gateway.
             </p>
 
             <p>The report's starting clue was {CLUE_WORD[debrief.clue]}.</p>
 
+            <h3>How the key leaked</h3>
+            {leakAftermath(debrief.leak).map((line) => <p key={line}>{line}</p>)}
             {debrief.leak && (
-                <>
-                    <h3>Where the key leaked</h3>
-                    {leakAftermath(debrief.leak).map((line) => <p key={line}>{line}</p>)}
-                    {debrief.leak.kind === 'ci_run' && (
-                        <p><a href={debrief.leak.path} target="_blank" rel="noopener">Open run {debrief.leak.run} in CI</a></p>
-                    )}
-                </>
+                <p><a href={debrief.leak.path} target="_blank" rel="noopener">Open run {debrief.leak.run} in CI</a></p>
             )}
 
             <h3>Exposed keys</h3>

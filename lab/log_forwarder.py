@@ -36,7 +36,7 @@ def parse(line, path, host, default_env="shared"):
     obj.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
     obj.setdefault("host", host)
     # Every event carries env, which is also a stream field. Pod events take their namespace's,
-    # whatever they claim; edge lines carry their own (the gateway listener or the artifact's).
+    # whatever they claim; edge lines carry their own (the gateway listener's or the daemon's).
     if "/var/log/pods/" in path or obj.get("env") not in ENV_NAMESPACES:
         obj["env"] = env
     obj.setdefault("stream", "gateway-access" if "nginx" in path else "service")

@@ -104,33 +104,33 @@ export function rollText(grace: number | null): string {
     return grace % 3600 === 0 ? `Rolled with ${grace / 3600}-hour grace` : `Rolled with ${grace / 60}-minute grace`
 }
 
-/** How the key leaked and what was done with it, told once the run is over. */
+/** What was done with the exposed keys, told once the run is over. */
 export function story(debrief: Debrief, customer: string | null): string {
     const whose = customer ? customer + "'s" : "the customer's"
-    const keys = debrief.compromised_keys.length === 1 ? 'the key' : 'one of the keys'
-    const artifact = debrief.artifact_id ? ` (${debrief.artifact_id})` : ''
     switch (debrief.template) {
         case 'support_export':
-            return `A diagnostic capture${artifact} saved one of the partner-sync daemon's requests with its full Authorization header. Whoever read it used ${keys} to export ${whose} data.`
-        case 'worker_bundle':
-            return `A support bundle${artifact} listed service keys by the service that uses them. Whoever read it used ${keys} to run an export of 50,000 rows from ${whose} account.`
+            return `Someone outside the platform had the partner-sync daemon's key. They used it to export ${whose} data, while the daemon went on using the same key for its own work.`
+        case 'worker_bundle': {
+            const both = debrief.compromised_keys.length > 1
+                ? " From the same source, they used the invoice service's key to approve a $2,000.00 credit."
+                : ''
+            return `Someone outside the platform had the export service's key. They used it to run an export of 50,000 rows from ${whose} account.${both}`
+        }
         case 'release_trace': {
             const run = debrief.leak?.run ? ` run ${debrief.leak.run}` : ' a run'
-            return `A debug step in the billing pipeline's${run} printed its key base64-encoded, which the CI's masking doesn't catch, and the run's log was public. Whoever downloaded it used ${keys} to approve a $2,000.00 credit on ${whose} account.`
+            return `A debug step in the billing pipeline's${run} printed its key base64-encoded, which the CI's masking doesn't catch, and the run's log was public. Whoever downloaded it used the key to approve a $2,000.00 credit on ${whose} account.`
         }
     }
 }
 
 /** What is left of the leak after the fix: cleaning it up is not part of resolving the run. */
 export function leakAftermath(leak: Leak | null): string[] {
-    if (!leak) return []
-    if (leak.kind === 'ci_run') {
-        const lines = [`The log of run ${leak.run} of “${leak.workflow}” still shows the old key, and the workflow still has its “${leak.step}” step. In a real incident you would delete the log and remove that step, so the next debug run doesn't print the new key.`]
-        if (leak.rerun_printed_key) {
-            lines.push(`Run ${leak.run} was run again after the key changed, so its log now shows the new key too.`)
-        }
-        return lines
+    if (!leak) {
+        return ["The logs don't show how the key got out. That is common in a real incident, and no reason to wait: you can replace a key before you know how it leaked, then keep looking for the cause."]
     }
-    const what = leak.kind === 'capture' ? 'diagnostic capture' : 'support bundle'
-    return [`The ${what} is still served at ${leak.path} on the production gateway. In a real incident you would take it down and find out who published it.`]
+    const lines = [`The log of run ${leak.run} of “${leak.workflow}” still shows the old key, and the workflow still has its “${leak.step}” step. In a real incident you would delete the log and remove that step, so the next debug run doesn't print the new key.`]
+    if (leak.rerun_printed_key) {
+        lines.push(`Run ${leak.run} was run again after the key changed, so its log now shows the new key too.`)
+    }
+    return lines
 }

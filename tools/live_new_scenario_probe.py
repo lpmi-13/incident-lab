@@ -59,8 +59,8 @@ def pipeline_runs():
 
 
 def roster():
-    # The key console's view: IDs and hashes, never key values.
-    return {row["credential_id"]: row["key_hash"] for row in room("/api/console/keys")["keys"]}
+    # The key console's view: key IDs and metadata, never key values.
+    return {row["credential_id"] for row in room("/api/console/keys")["keys"]}
 
 
 def wait_for(predicate, timeout, description):
@@ -78,7 +78,7 @@ def main():
     assert before["phase"] != "provisioning", "a new scenario is already being prepared"
     old_events = logs("_time:2h event_id:*", limit=5)
     assert old_events, "the current scenario has no indexed events to compare against"
-    old_roster, old_bindings = set(roster()), bound_credentials()
+    old_roster, old_bindings = roster(), bound_credentials()
     old_runs = {row["id"] for row in pipeline_runs()}
     assert old_runs, "the pipeline has no runs to compare against"
 
@@ -93,14 +93,14 @@ def main():
 
     assert all(not logs('event_id:"' + event["event_id"] + '"') for event in old_events), \
         "events from the previous scenario are still indexed"
-    current = roster()
-    new_roster = set(current)
+    new_roster = roster()
     assert new_roster and not new_roster & old_roster, "credentials from the previous scenario remain"
     new_bindings = bound_credentials()
     assert all(new_bindings[name] != old_bindings[name] for name in new_bindings), \
         "a service binding still holds the previous scenario's key"
-    assert set(new_bindings.values()) <= set(current.values()), \
-        "a service binding's key hash is not in the roster"
+    # Each workload's new key is accepted and on record: the gateway names it by an ID in the roster.
+    used = {row["key_id"] for row in logs("_time:5m stream:gateway-access auth_result:VALID", limit=2000)}
+    assert used and used <= roster(), "the gateway accepted a key that is not in the roster"
     # The repository is recreated, so none of the old runs, and their logs, remain.
     runs = pipeline_runs()
     assert not {row["id"] for row in runs} & old_runs, "runs from the previous scenario remain"
@@ -109,7 +109,7 @@ def main():
     preflight = wait_for(lambda: (p if (p := room("/api/preflight"))["ready"] else None), 120,
                          "every service, the daemon and the pipeline to be healthy")
     print(json.dumps({"result": "passed", "scenario_number": status["scenario_number"],
-                      "template_leak": "ci_run" if status.get("ci_url") and logs("stream:ci-access") else "artifact",
+                      "template_leak": "ci_run" if status.get("ci_url") and logs("stream:ci-access") else None,
                       "provisioning_seconds": round(ready_at - started, 1),
                       "incident_seconds": round(time.monotonic() - started, 1),
                       "credentials": len(new_roster), "pipeline_runs": len(runs),

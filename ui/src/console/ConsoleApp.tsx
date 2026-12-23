@@ -4,7 +4,7 @@ import {DateTime} from '../components/DateTime'
 import {EmptyState} from '../components/EmptyState'
 import {StatusBadge} from '../components/StatusBadge'
 import {api} from '../lib/api'
-import {ENV_LABEL, hashPrefix} from '../lib/format'
+import {ENV_LABEL} from '../lib/format'
 import type {Env, KeyList, KeyRow, KeyStatus, RolledKey} from '../lib/types'
 import {KeyInspector} from './KeyInspector'
 import {NewKeyPanel, RevokeDialog, RollDialog} from './dialogs'
@@ -21,8 +21,8 @@ function initialEnv(): Env {
 function matches(row: KeyRow, query: string): boolean {
     if (!query) return true
     const q = query.toLowerCase()
-    return row.key_hash.includes(q) || row.credential_id.includes(q) ||
-        row.owner.toLowerCase().includes(q) || row.name.toLowerCase().includes(q)
+    return row.credential_id.includes(q) || row.owner.toLowerCase().includes(q) ||
+        row.name.toLowerCase().includes(q)
 }
 
 export function ConsoleApp() {
@@ -108,7 +108,7 @@ export function ConsoleApp() {
                         <ExternalLink size={12} className="external" aria-label="opens in a new tab"/>
                     </a>
                 </nav>
-                <div className="sidebar-footer">Keys are stored as SHA-256 hashes. The console never shows a key except once, right after you roll it.</div>
+                <div className="sidebar-footer">The console names keys by their ID. It shows a key itself only once, right after you roll it.</div>
             </aside>
 
             <div className="shell">
@@ -125,7 +125,7 @@ export function ConsoleApp() {
                     <div className="search">
                         <Search size={14} aria-hidden="true"/>
                         <input value={query} onChange={(event) => setQuery(event.target.value)}
-                               placeholder="Search by SHA-256 hash, key ID, owner or key name"
+                               placeholder="Search by key ID, owner or key name"
                                aria-label="Search keys" spellCheck={false}/>
                         {query && <button type="button" className="icon-btn clear" onClick={() => setQuery('')}
                                           aria-label="Clear search"><X size={14} aria-hidden="true"/></button>}
@@ -168,7 +168,7 @@ export function ConsoleApp() {
                                     </EmptyState>
                                 ) : shown.length === 0 ? (
                                     <EmptyState icon={SearchX} title="No keys match">
-                                        Search takes a full or partial SHA-256 hash, a key ID, an owner or a key name.
+                                        Search takes a full or partial key ID, an owner or a key name.
                                     </EmptyState>
                                 ) : (
                                     <div className="table-scroll">
@@ -180,7 +180,6 @@ export function ConsoleApp() {
                                                 <th scope="col">Status</th>
                                                 <th scope="col">Last used</th>
                                                 <th scope="col">Key ID</th>
-                                                <th scope="col">SHA-256</th>
                                             </tr>
                                             </thead>
                                             <tbody>
@@ -202,7 +201,6 @@ export function ConsoleApp() {
                                                     <td><StatusBadge status={row.status}/></td>
                                                     <td><DateTime value={row.last_used_at} relative/></td>
                                                     <td className="mono id">{row.credential_id}</td>
-                                                    <td className="mono id" title={row.key_hash}>{hashPrefix(row.key_hash, 16)}…</td>
                                                 </tr>
                                             ))}
                                             </tbody>

@@ -263,6 +263,92 @@ a.tool:focus-visible {
     color: var(--text-3);
 }
 
+/* ─── The system map ─────────────────────────────────────────────────────── */
+
+.system-map h2 {
+    margin: 0 0 14px;
+    color: var(--text-bright);
+    font-size: 18px;
+    font-weight: 600;
+}
+
+.system-map p {
+    max-width: 70ch;
+    margin: 12px 0 0;
+    color: var(--text-2);
+    font-size: 13px;
+}
+
+.map-scroll {
+    padding: 16px;
+    overflow-x: auto;
+    border: 1px solid var(--border-faint);
+    border-radius: 9px;
+    background: var(--surface);
+}
+
+.map-scroll svg {
+    display: block;
+    width: 100%;
+    min-width: 640px;
+    height: auto;
+}
+
+.map-box rect {
+    fill: var(--raised);
+    stroke: var(--border-hover);
+}
+
+.map-box text {
+    fill: var(--text-bright);
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.map-box .map-detail,
+.map-label {
+    fill: var(--text-2);
+    font-size: 12px;
+    font-weight: 400;
+}
+
+.map-box.gateway rect {
+    stroke: var(--accent);
+    stroke-width: 2;
+}
+
+.map-box.unknown rect {
+    fill: transparent;
+    stroke: var(--status-warn);
+    stroke-dasharray: 5 4;
+}
+
+.map-box.log rect {
+    fill: transparent;
+    stroke: var(--border-hover);
+}
+
+.map-lines path,
+.map-join {
+    fill: none;
+    stroke: var(--text-3);
+    stroke-width: 1.5;
+}
+
+.map-lines .unknown {
+    stroke: var(--status-warn);
+    stroke-dasharray: 5 4;
+}
+
+.map-lines .log,
+.map-join {
+    stroke-dasharray: 2 4;
+}
+
+#map-arrow path {
+    fill: var(--text-3);
+}
+
 .hint-panel {
     padding: 20px 24px;
     border: 1px solid var(--border-faint);

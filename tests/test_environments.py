@@ -1,15 +1,11 @@
-"""The production and test environments: scenario world, routing, logs and artifacts."""
+"""The production and test environments: scenario world, routing and logs."""
 
-import json
 import threading
 
 import pytest
 
 from lab import controller as controller_module, log_forwarder
-from lab.controller import (ENV_PREFIX, ENVS, TEMPLATE_WORKLOAD, WORKLOADS, Controller, call,
-                            make_scenario)
-from lab.diagnostics import Handler as DiagnosticsHandler
-from tests.helpers import serve
+from lab.controller import (ENV_PREFIX, ENVS, TEMPLATE_WORKLOAD, WORKLOADS, Controller, make_scenario)
 
 
 VARIANTS = [("support_export", False), ("worker_bundle", False), ("worker_bundle", True),
@@ -28,7 +24,7 @@ def test_world_mirrors_both_environments_and_targets_one(template, two_key, env)
     mirrored = [c for c in credentials if c["name"] not in ("old diagnostic", "retired backup")]
     by_env = {e: sorted((c["principal_id"], c["name"]) for c in mirrored if c["env"] == e) for e in ENVS}
     assert by_env["prod"] == by_env["test"] and len(by_env["prod"]) == 25
-    # The retired samples sit in the incident's environment, beside the leaked keys.
+    # The retired samples sit in the incident's environment, beside the exposed keys.
     assert {c["env"] for c in credentials if c["name"] in ("old diagnostic", "retired backup")} == {env}
     assert len(state["target_ids"]) == (2 if two_key else 1)
     # Only a workload's key is ever exposed: the one this template's workload uses in the
@@ -97,8 +93,8 @@ def test_each_key_calls_its_own_environment_gateway():
     ("/var/log/pods/platform_auth-api-abc_123/auth/0.log",
      '2026-12-15T10:00:00Z stdout F {"stream":"service"}', "shared"),
     ("/var/log/nginx/access.log", '{"stream":"gateway-access","env":"test"}', "test"),
-    ("/var/log/incident-lab/diagnostics.jsonl", '{"stream":"edge-diagnostics"}', "shared"),
-    ("/var/log/incident-lab/diagnostics.jsonl", '{"stream":"edge-diagnostics","env":"staging"}', "shared"),
+    ("/var/log/incident-lab/partner-sync-prod.jsonl", '{"stream":"client"}', "shared"),
+    ("/var/log/incident-lab/partner-sync-prod.jsonl", '{"stream":"client","env":"staging"}', "shared"),
     ("/var/log/incident-lab/partner-sync-test.jsonl", '{"stream":"client","service":"partner-sync","env":"test"}', "test"),
 ])
 def test_every_forwarded_event_carries_an_environment(path, line, expected):
@@ -111,20 +107,3 @@ def test_a_forwarded_event_is_summarized_by_its_own_message():
     event = log_forwarder.parse('{"event":"gateway_request","message":"GET /v1/catalog 200"}', path, "node")
     assert event["_msg"] == "GET /v1/catalog 200" and "message" not in event
     assert log_forwarder.parse('{"event":"gateway_request"}', path, "node")["_msg"] == "gateway_request"
-
-
-def test_diagnostics_access_events_name_the_artifact_environment(tmp_path, capfd):
-    DiagnosticsHandler.directory = tmp_path / "diagnostics"
-    DiagnosticsHandler.admin_token = "private-test-token"
-    diag, diag_url = serve(DiagnosticsHandler)
-    try:
-        assert call(diag_url, "/internal/artifacts/capture_testenv01", method="PUT",
-                    token="private-test-token", data={"content": "synthetic", "env": "test"})[0] == 200
-        assert call(diag_url, "/internal/artifacts/capture_unknown01", method="PUT",
-                    token="private-test-token", data={"content": "synthetic", "env": "staging"})[0] == 400
-        capfd.readouterr()
-        assert call(diag_url, "/diagnostics/capture_testenv01")[0] == 200
-        event = json.loads(capfd.readouterr().out.strip().splitlines()[-1])
-        assert event["event"] == "artifact_accessed" and event["env"] == "test"
-    finally:
-        diag.shutdown()

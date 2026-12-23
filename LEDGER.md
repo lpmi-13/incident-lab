@@ -313,6 +313,20 @@ This file is the local handoff record. Update it immediately after each discrete
 - Background staff exports go to all three customers in both environments. Staff also approve small credits for their own customers (North Quay and Blue Finch), beside the invoice service's for Elm Works; no key gained a scope.
 - Check: 124 Python and 24 UI tests, type checks, and all five `:dev` images rebuilt. `e2e/local_stack.py` passed for Support export (production and test) and Release trace (test); it now also checks gateway messages and the clue. It has no log forwarder or k3s, so the forwarded `_msg` lines, the 15-second client cadence and the Worker bundle's remediation still need a live run. Its host ports (such as 53080) fall in the ephemeral range, so a run can fail at start with `address already in use`; rerun it.
 
+### 2026-12-23 — Key IDs replace hashing, and the staged leaks are gone
+
+Agreed with the user on 2026-12-23. This supersedes the 2026-12-14 decisions that gateway logs only hint at a key and that learners hash the raw key to find its record.
+
+- **Why:** the `/diagnostics/` artifacts were a prop. Nothing explained who made them or how the attacker found them. Internal users of a real system would not handle raw keys either.
+- **Gateway and key service:** `/v1/verify` returns `X-Key-ID` for any key on record, rejected ones included. The access log has `key_id` in place of `key_hint`, and no part of a key. The business API still receives neither.
+- **Leaks:** Support export and Worker bundle publish nothing. The debrief says the logs don't show how the key got out. Release trace keeps its public run log as the root cause, but learners no longer need to decode it.
+- **Two keys:** the attacker now uses both, from one source. The second (the invoice service's) approves a credit, and only a search for the source finds it. Its first event is `evidence.second_action`.
+- **Console:** no SHA-256 column, field or search; the key ID identifies a key everywhere. Hashes stay in the database and the evaluator.
+- **Room:** a map of how requests flow (`ui/src/room/SystemMap.tsx`), and new pivot, trace and fix hints.
+- **Renamed:** `lab/diagnostics.py` is `lab/edge_agent.py` (unit `incident-edge-agent`, `EDGE_AGENT_URL`); it only manages the daemon's files now. The template IDs, `worker_bundle` included, are unchanged.
+- Check: 122 Python tests with PostgreSQL, 26 UI tests, and the local stack for Support export (prod) and Release trace (test) all passed. The Room and console were checked in headless Chrome with stub data.
+- **Not yet checked live.** Both live probes were rewritten for key IDs but have only been compiled. The Kubernetes path, index readiness with two keys, and the renamed systemd unit need a published run. Nothing has been published: the manifest still pins v13.
+
 ## Live validation history
 
 Task 4B substrate and Task 5B live scenario checks are complete; dated results follow.
@@ -685,8 +699,8 @@ Goal: keep the loop of investigating a user report, isolating an anomaly and rem
     - Self-hosted Unkey: MySQL, Redis, MinIO, ClickHouse, Vault, two APIs and a dashboard are too heavy for 1-vCPU VMs in 8 GiB, and it is AGPL.
     - Kong OSS: its key-auth stores keys in plaintext.
     - Tyk OSS: it hashes keys, but its dashboard is commercial.
-  - Store keys as plain SHA-256 and drop the HMAC pepper, so learners can hash a leaked key themselves.
-  - The console shows key ID, owner, name, environment and full hash. It never shows a raw key or any of its characters.
+  - Store keys as plain SHA-256 and drop the HMAC pepper, so learners can hash a leaked key themselves. *(Learners no longer hash keys since 2026-12-23.)*
+  - The console shows key ID, owner, name, environment and full hash *(no hash since 2026-12-23)*. It never shows a raw key or any of its characters.
   - Record who performed each key action: the learner through the console, or the system and the planted "other engineer".
 - **Gateway.** nginx `auth_request` on edge-01 calls the auth service in front of the business services, with separate production and test listeners. It forwards principal, tenant and scopes upstream, never the key ID.
 - **Environments.**
@@ -695,7 +709,7 @@ Goal: keep the loop of investigating a user report, isolating an anomaly and rem
   - Every log event carries `env`, which is also a VictoriaLogs stream field.
   - Test runs at 1 replica. Measure memory on the free tier, because the VMs already total the manifest's 8 GiB.
 - **Correlation.**
-  - Gateway logs show a redacted key: the environment prefix plus the last 4 characters, e.g. `nw_live_…7Hq2`. This is a clue, not an answer; no key ID or hash prefix appears.
+  - Gateway logs show a redacted key: the environment prefix plus the last 4 characters, e.g. `nw_live_…7Hq2`. This is a clue, not an answer; no key ID or hash prefix appears. *(Superseded 2026-12-23: gateway logs show the key ID.)*
   - Business logs carry principal and tenant only.
   - Per-request auth verification logs stay out of the shared index; key lifecycle events appear in the console's audit tab.
   - Owners hold several active keys in the same environment, so only the hash picks the record.

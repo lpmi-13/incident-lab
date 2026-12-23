@@ -1,32 +1,19 @@
 import re
 from pathlib import Path
 
-from lab.auth import new_key
-
 
 EDGE = Path("rootfs/edge/etc/nginx")
 
 
-def key_hint(authorization):
-    """Apply the gateway's key_hint map the way Nginx does (the pattern is plain PCRE)."""
+def test_gateway_logs_the_key_id_never_the_key():
     config = (EDGE / "conf.d/incident-log.conf").read_text()
-    block = re.search(r"map \$http_authorization \$lab_key_hint \{(.*?)\n\}", config, re.S).group(1)
-    pattern, template = re.search(r'"~(.+?)" "(.+?)";', block).groups()
-    match = re.search(pattern, authorization)
-    if match:
-        return re.sub(r"\$(\d)", lambda m: match.group(int(m.group(1))), template)
-    return "-" if authorization == "" else "unrecognized"
-
-
-def test_gateway_logs_a_redacted_key_never_the_key():
-    for env, prefix in (("prod", "nw_live_"), ("test", "nw_test_")):
-        key = new_key(env)
-        hint = key_hint("Bearer " + key)
-        assert hint == prefix + "..." + key[-4:]
-        assert key[len(prefix):-4] not in hint
-    assert key_hint("") == "-"
-    assert key_hint("Bearer cil_legacy") == "unrecognized"
-    assert key_hint("Basic dXNlcjpwYXNz") == "unrecognized"
+    log = config.split("log_format")[1]
+    assert '"key_id":"$lab_key_id"' in log and '"auth_result":"$lab_auth_result"' in log
+    # Nothing in the log configuration reads the key, not even to redact it.
+    assert "http_authorization" not in config
+    site = (EDGE / "sites-available/incident-lab").read_text()
+    assert "auth_request_set $lab_key_id $upstream_http_x_key_id;" in site
+    assert 'set $lab_key_id "-";' in site  # A request that carries no key to check.
 
 
 def test_gateway_forwards_identity_but_never_the_key():
@@ -36,9 +23,8 @@ def test_gateway_forwards_identity_but_never_the_key():
     assert 'proxy_set_header Authorization "";' in api
     for header in ("X-Principal-ID", "X-Tenant-ID", "X-Scopes", "X-Env"):
         assert "proxy_set_header " + header in api
-    assert "credential" not in site.lower() and "key_id" not in site.lower()
-    log = (EDGE / "conf.d/incident-log.conf").read_text()
-    assert '"key_hint":"$lab_key_hint"' in log and "$http_authorization\"" not in log.split("log_format")[1]
+    # The key's ID goes to the access log only.
+    assert "key_id" not in "".join(re.findall(r"proxy_set_header .*", site)).lower()
 
 
 def port_map(name):
@@ -60,5 +46,4 @@ def test_each_listener_is_one_environment_end_to_end():
     assert "proxy_set_header X-Gateway-Env $lab_env;" in site
     assert "proxy_set_header X-Env $lab_env;" in site
     assert "proxy_pass http://$lab_business;" in site
-    diagnostics = re.search(r"location /diagnostics/ \{(.*?)\n    \}", site, re.S).group(1)
-    assert "if ($lab_env = test)" in diagnostics and "return 404" in diagnostics
+    assert "diagnostics" not in site  # Nothing but the API is served.

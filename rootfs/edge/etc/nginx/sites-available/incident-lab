@@ -1,22 +1,15 @@
 # API gateway for both environments: port 80 is production and port 8080 is test (see
 # $lab_env in conf.d/incident-log.conf). Every /v1/ call is verified by the shared key service,
 # which rejects a key from the other environment, before it reaches that environment's business
-# API. The business API receives the principal, tenant and scopes but never the key or its ID.
+# API. The business API receives the principal, tenant and scopes but never the key or its ID;
+# the key's ID goes to this gateway's access log only.
 server {
     listen 80;
     listen 8080;
     access_log /var/log/nginx/access.log incident;
     client_max_body_size 64k;
     set $lab_auth_result "-";
-
-    location /diagnostics/ {
-        # The public diagnostics endpoint exists on the production listener only.
-        if ($lab_env = test) {
-            return 404 '{"error":"not_found"}';
-        }
-        proxy_pass http://127.0.0.1:8090;
-        proxy_set_header X-Request-ID $lab_request_id;
-    }
+    set $lab_key_id "-";
 
     location = /healthz {
         proxy_pass http://$lab_business/healthz;
@@ -38,6 +31,7 @@ server {
     location /v1/ {
         auth_request /_verify;
         auth_request_set $lab_auth_result $upstream_http_x_auth_result;
+        auth_request_set $lab_key_id $upstream_http_x_key_id;
         auth_request_set $auth_principal $upstream_http_x_principal_id;
         auth_request_set $auth_tenant $upstream_http_x_tenant_id;
         auth_request_set $auth_scopes $upstream_http_x_scopes;

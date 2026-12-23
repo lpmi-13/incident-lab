@@ -7,6 +7,7 @@ import type {Preflight, RoomStatus} from '../lib/types'
 import {Debrief} from './Debrief'
 import {Guide} from './Guide'
 import {Notice} from './Notice'
+import {SystemMap} from './SystemMap'
 import {summarize} from './text'
 
 const HINTS = 5
@@ -14,7 +15,7 @@ const CHECK_LABEL: Record<string, string> = {
     customer_journey: 'Customer requests',
     key_api: 'Key service',
     business_api: 'Business APIs',
-    diagnostics: 'Diagnostics',
+    edge_agent: 'Edge host',
     log_ingestion: 'Log indexing',
     service_bindings: 'Services and pipeline',
     ci: 'CI server',
@@ -179,6 +180,7 @@ export function RoomApp() {
                             </div>
                         </div>
                     </section>
+                    <SystemMap/>
                     {status && !status.debrief && (
                         <section className="hint-panel" aria-labelledby="hints-title">
                             <div className="hint-panel-head">

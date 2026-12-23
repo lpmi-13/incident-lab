@@ -166,7 +166,7 @@ def evaluating_controller(tmp_path, monkeypatch):
     controller = bare_controller(tmp_path, make_scenario(b"e" * 32, "support_export"))
     controller.state["phase"] = "incident"
     controller.auth_url = "http://auth.invalid"
-    controller.diagnostics_url = "http://edge.invalid:8090"
+    controller.edge_agent_url = "http://edge.invalid:8090"
     controller.admin_token = "private-test-token"
     controller.kubeconfig = None
     controller.log_url = None

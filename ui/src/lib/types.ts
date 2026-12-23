@@ -1,14 +1,13 @@
 export type Env = 'prod' | 'test'
 export type KeyStatus = 'active' | 'expiring' | 'expired' | 'revoked'
 
-/** A key as the console shows it: metadata and the SHA-256 of the key, never the key. */
+/** A key as the console shows it: its ID and metadata, never the key. */
 export interface KeyRow {
     credential_id: string
     owner: string
     kind: 'human' | 'service'
     name: string
     env: Env
-    key_hash: string
     scopes: string[]
     status: KeyStatus
     replaces_id: string | null
@@ -84,15 +83,14 @@ export interface OutageDetail {
     runs?: number[]
 }
 
-/** Where the exposed key was found: a capture or bundle on the gateway, or a CI run's log. */
+/** The CI run whose log exposed the pipeline's key. */
 export interface Leak {
-    kind: 'capture' | 'bundle' | 'ci_run'
+    kind: 'ci_run'
     env: Env
     path: string
-    artifact_id?: string
-    run?: number
-    workflow?: string
-    step?: string
+    run: number
+    workflow: string
+    step: string
     by?: string
     /** The leaking run was run again after the key changed, so it printed the new key too. */
     rerun_printed_key?: boolean
@@ -128,9 +126,9 @@ export interface Debrief {
     incident_at: string | null
     finished_at: string | null
     attack_requests: number
-    artifact_id: string | null
+    /** Null when nothing shows how the key got out. */
     leak: Leak | null
-    evidence: {action?: string | null; leak?: string | null; privilege?: string[] | null}
+    evidence: {action?: string | null; second_action?: string | null; leak?: string | null; privilege?: string[] | null}
     simulated_source: string
 }
 

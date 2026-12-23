@@ -46,11 +46,11 @@ def serve(handler):
     return server, f"http://127.0.0.1:{server.server_port}"
 
 
-def gateway(auth_url, app_url, diag_url, env="prod"):
+def gateway(auth_url, app_url, env="prod"):
     """A stand-in for the edge Nginx gateway, following the same auth_request contract.
 
-    Diagnostics go straight to their service. Every /v1/ call is verified first; the business
-    API then receives the principal, tenant and scopes, never the key.
+    Every /v1/ call is verified first; the business API then receives the principal, tenant and
+    scopes, never the key.
     """
 
     def fetch(request):
@@ -60,7 +60,7 @@ def gateway(auth_url, app_url, diag_url, env="prod"):
             return exc
 
     class Gateway(BaseHTTPRequestHandler):
-        verdicts = []  # (path, auth result), as the access log's auth_result field records them
+        lines = []  # The access log's fields that lead from a request to a source and a key.
 
         def log_message(self, *args):
             pass
@@ -85,14 +85,16 @@ def gateway(auth_url, app_url, diag_url, env="prod"):
             data = self.rfile.read(length) if length else None
             passed = {k: v for k, v in self.headers.items()
                       if k.lower() in ("x-request-id", "content-type")}
-            if self.path.startswith("/diagnostics/"):
-                base = diag_url
-            elif self.path.startswith("/v1/"):
+            if self.path.startswith("/v1/"):
                 verify = Request(auth_url + "/v1/verify", headers={
                     "Authorization": self.headers.get("Authorization", ""), "X-Gateway-Env": env})
                 with fetch(verify) as verdict:
                     verdict.read()
-                    Gateway.verdicts.append((self.path, verdict.headers.get("X-Auth-Result")))
+                    Gateway.lines.append({
+                        "path": self.path, "request_id": self.headers.get("X-Request-ID"),
+                        "source_label": self.headers.get("X-Client-Label") or "127.0.0.1",
+                        "key_id": verdict.headers.get("X-Key-ID"),
+                        "auth_result": verdict.headers.get("X-Auth-Result")})
                     if verdict.status == 401:
                         return self.reply(401, b'{"error":"invalid_key"}')
                     if verdict.status != 200:
@@ -215,7 +217,7 @@ class FakeDaemon:
             self.restart(env)
 
     def restart(self, env):
-        from lab.diagnostics import bound_key
+        from lab.edge_agent import bound_key
         self.keys[env] = bound_key(self.binding_dir / "partner-sync" / (env + ".env"))
 
     def tick(self, env):

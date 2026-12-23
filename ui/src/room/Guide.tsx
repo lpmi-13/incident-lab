@@ -1,6 +1,5 @@
 import {CopyField} from '../components/CopyField'
 
-const HASH = `printf '%s' "$KEY" | sha256sum`
 const PATCH = `kubectl -n ENV patch secret SERVICE-key -p '{"stringData":{"api_key":"NEW_KEY"}}'`
 const RESTART = 'kubectl -n ENV rollout restart deployment/SERVICE'
 const UNIT_FILE = 'systemctl cat SERVICE@ENV'
@@ -47,35 +46,29 @@ export function Guide({logsHref, ciUrl, hints, rules}: {
                     <p className="scenario-hint">{hints[2]}</p>
                     <p>
                         Replace the whole search with <code>request_id:"VALUE"</code>. The gateway's line adds{' '}
-                        <code>source_label</code>, and <code>key_hint</code>: the key's environment prefix and last
-                        four characters.
+                        <code>source_label</code>, where it came from, and <code>key_id</code>, the key it used.
                     </p>
                 </li>}
                 {hints.length >= 4 &&
                 <li>
                     <h3>Trace</h3>
-                    <p className="guide-aim">Find where the key leaked.</p>
+                    <p className="guide-aim">Find everything the attacker used, and who else depends on it.</p>
                     <p className="scenario-hint">{hints[3]}</p>
                     <p>
-                        Search <code>source_label:"VALUE"</code> and look at the earliest lines. If they are missing,
-                        widen the time range to before the report. Note whether the leaked copy is still there for
-                        others to read: a leak can outlast the fix.
+                        Search <code>source_label:"VALUE"</code> and list every <code>key_id</code> in the results. Then
+                        search <code>key_id:"VALUE"</code> for each one: the lines from other sources are its real
+                        client. If early lines are missing, widen the time range to before the report.
                     </p>
                 </li>}
                 {hints.length >= 5 &&
                 <li>
                     <h3>Confirm and fix</h3>
-                    <p className="guide-aim">Prove which key it is, then replace it without cutting off its client.</p>
+                    <p className="guide-aim">Replace each exposed key without cutting off its client.</p>
                     <p className="scenario-hint">{hints[4]}</p>
                     <p>
-                        Check that the full key's prefix and last four characters match the gateway's key hint. Then
-                        hash it in the <span className="nowrap">edge-01</span> terminal:
-                    </p>
-                    <CopyField value={HASH} label="Command to hash a key"/>
-                    <p>
-                        Search for the hash in the <a href="/console/" target="_blank" rel="noopener">key console</a>. It
-                        matches exactly one key; the last four characters alone find nothing there. Owners hold several
-                        keys, with the same names in production and test.
+                        Search for each key ID in the <a href="/console/" target="_blank" rel="noopener">key console</a> and
+                        check its owner and environment. Owners hold several keys, with the same names in production
+                        and test, so go by the ID and not the name.
                     </p>
                     <div className="hint-rules">
                         <strong>Keep in mind</strong>
