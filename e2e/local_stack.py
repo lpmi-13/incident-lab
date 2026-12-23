@@ -92,6 +92,9 @@ def check_gateway_log(state):
     assert attack and all(line["key_hint"] == hint for line in attack), attack[:2]
     if state.get("artifact_id"):  # The attacker's download of the leak, under the same label.
         assert any(line["path"] == "/diagnostics/" + state["artifact_id"] for line in attacker)
+    # Each line sums itself up for the log browser, source included.
+    assert all(line["message"] == f"{line['method']} {line['path']} {line['outcome']} from {line['source_label']}"
+               for line in lines)
     # The attacker used the incident's own environment listener.
     assert {line["env"] for line in attack} == {state["env"]}
     assert any(line["key_hint"] == hint and line["auth_result"] == "REVOKED" for line in lines)
@@ -314,6 +317,9 @@ def main():
         notice = get("http://127.0.0.1:58081/api/status")[1]["notice"]
         assert notice["channel"] in ("ticket", "chat", "email") and notice["body"] and notice["customer"]
         assert not any(word in json.dumps(notice).lower() for word in ("prod", "test"))
+        # Its clue is the seed's pick; an ID it quotes is the attacker's first export or credit.
+        assert state["clue"] and state["first_attack"]["object_id"]
+        assert (state["first_attack"]["object_id"] in notice["body"]) == (state["clue"] == "object")
         # The key console finds the leaked key's record by its hash and acts as the learner.
         target = next(c for c in state["credentials"] if c["credential_id"] == state["target_ids"][0])
         listing = get("http://127.0.0.1:58081/api/console/keys")[1]
@@ -351,6 +357,7 @@ def main():
         assert compromised == state["target_ids"], (compromised, state["target_ids"])
         assert sorted(a["action"] for a in debrief["actions"]) == ["revoked", "rolled"]
         assert all(a["on_compromised_key"] for a in debrief["actions"]) and debrief["disruption"] == []
+        assert debrief["clue"] == state["clue"]
         assert debrief["leak"]["kind"] == ("capture" if template == "support_export" else "ci_run")
         # The evaluator never sends a key; this call, like a learner's check, logs the rejection.
         assert edge_status("/v1/whoami", target["secret"], target_env) == 401

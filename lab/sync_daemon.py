@@ -31,12 +31,14 @@ def sync_once(api_url, key, env):
                                                            "X-Request-ID": request_id})
         with urlopen(request, timeout=5) as response:
             response.read()
-        return {**line, "outcome": "success"}, "catalog synced"
+        return {**line, "outcome": "success", "message": SERVICE + ": GET /v1/catalog succeeded"}, "catalog synced"
     except HTTPError as exc:
         reason = "the API rejected the key" if exc.code in (401, 403) else "the API call failed"
-        return {**line, "outcome": "failed", "status": exc.code}, f"sync failed: {reason} (HTTP {exc.code})"
+        return {**line, "outcome": "failed", "status": exc.code,
+                "message": f"{SERVICE}: GET /v1/catalog failed (HTTP {exc.code})"}, f"sync failed: {reason} (HTTP {exc.code})"
     except (URLError, OSError, ValueError) as exc:
-        return ({**line, "outcome": "failed", "error_type": type(exc).__name__},
+        return ({**line, "outcome": "failed", "error_type": type(exc).__name__,
+                 "message": f"{SERVICE}: GET /v1/catalog failed ({type(exc).__name__})"},
                 f"sync failed: {type(exc).__name__}")
 
 

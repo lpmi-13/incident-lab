@@ -186,7 +186,8 @@
         "kind": "http-port",
         "name": "Room",
         "machine": "ops-01",
-        "number": 8080
+        "number": 8080,
+        "active": true
       },
       {
         "id": "terminal-edge-01",

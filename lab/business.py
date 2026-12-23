@@ -30,6 +30,19 @@ OPERATIONS = {
 }
 
 
+def summary(event, outcome, principal_id, tenant_id, details):
+    """The readable line an audit event carries: who did what, to which tenant."""
+    dollars = f"${details.get('amount_cents', 0) / 100:,.2f}"
+    done, attempt = {
+        "catalog_read": ("read the catalog of", "reading the catalog of"),
+        "order_created": (f"placed a {dollars} order for", "placing an order for"),
+        "tenant_export": (f"exported {details.get('row_count')} rows from", "an export from"),
+        "credit_approved": (f"approved a {dollars} credit for", "approving a credit for"),
+    }[event]
+    return f"{principal_id} {done} {tenant_id}" if outcome == "success" else \
+        f"{principal_id} was denied {attempt} {tenant_id}"
+
+
 class Store:
     def __init__(self, dsn: str):
         self.dsn = dsn
@@ -47,7 +60,7 @@ class Store:
             (event_id, request_id, principal_id, tenant_id, service, event, outcome, json.dumps(safe)))
         emit(stream="platform-audit", event_id=event_id, request_id=request_id,
              principal_id=principal_id, tenant_id=tenant_id, service=service, event=event,
-             outcome=outcome, **safe)
+             outcome=outcome, message=summary(event, outcome, principal_id, tenant_id, safe), **safe)
         return event_id
 
     def bootstrap(self, payload):
@@ -107,7 +120,7 @@ class Handler(JSONHandler):
         request_id = self.request_id()
         path = urlparse(self.path).path
         emit(stream="service", request_id=request_id, service="platform-api", event="request",
-             method=self.command, path=path)
+             method=self.command, path=path, message=f"{self.command} {path}")
         try:
             if path == "/healthz":
                 with self.store.connect() as conn, conn.cursor() as cur:

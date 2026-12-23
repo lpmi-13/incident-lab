@@ -1,7 +1,7 @@
 import {RotateCcw} from 'lucide-react'
 import {formatDateTime} from '../lib/format'
 import type {Debrief as DebriefData, WrongKeyDetail} from '../lib/types'
-import {ENV_WORD, debriefTitle, disruptionSentence, failureSentence, leakAftermath, rollText, story} from './text'
+import {CLUE_WORD, ENV_WORD, debriefTitle, disruptionSentence, failureSentence, leakAftermath, rollText, story} from './text'
 
 /** A key named the way the console shows it: its name, and whose it is. */
 function KeyCell({owner, name}: {owner: string | null; name: string | null}) {
@@ -48,6 +48,8 @@ export function Debrief({debrief, customer, onNewScenario, busy}: {
                 It happened in {ENV_WORD[debrief.env]}. The attacker sent {debrief.attack_requests} request
                 {debrief.attack_requests === 1 ? '' : 's'} with the exposed key through the {ENV_WORD[debrief.env]} gateway.
             </p>
+
+            <p>The report's starting clue was {CLUE_WORD[debrief.clue]}.</p>
 
             {debrief.leak && (
                 <>

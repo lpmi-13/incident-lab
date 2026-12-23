@@ -40,7 +40,9 @@ def parse(line, path, host, default_env="shared"):
     if "/var/log/pods/" in path or obj.get("env") not in ENV_NAMESPACES:
         obj["env"] = env
     obj.setdefault("stream", "gateway-access" if "nginx" in path else "service")
-    obj.setdefault("_msg", obj.get("event", "log event"))
+    # A line's own summary is what the log browser shows before a row is expanded.
+    message = obj.pop("message", None)
+    obj.setdefault("_msg", message or obj.get("event", "log event"))
     return obj
 
 

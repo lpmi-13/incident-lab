@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -13,7 +14,8 @@ import pytest
 
 from lab.auth import Handler as AuthHandler, Store as AuthStore, key_hash
 from lab.business import Handler as BusinessHandler, Store as BusinessStore
-from lab.controller import LEARNER, Controller, Handler as RoomHandler, call, make_scenario
+from lab.controller import (CLUES, LEARNER, Controller, Handler as RoomHandler, call, choose_clue, hint,
+                            make_scenario)
 from lab.diagnostics import Handler as DiagnosticsHandler
 from lab import controller as controller_module
 from lab.ci import WORKFLOW_TITLE
@@ -154,6 +156,74 @@ def test_room_lead_points_to_relevant_log_events(template, event, monkeypatch):
     status = controller.public_status()
     assert f"event:{event}" in status["lead"]["query"]
     assert controller.state["target_ids"][0] not in json.dumps(status["lead"])
+
+
+@pytest.mark.parametrize("template", ["support_export", "worker_bundle", "release_trace"])
+def test_five_hints_never_name_the_caller_or_the_environment(template):
+    for clue in CLUES[template]:
+        hints = [hint(template, tier, clue) for tier in range(1, 6)]
+        assert len(set(hints)) == 5 and hints[0] == CLUES[template][clue]["hint"]
+        assert hint(template, 0, clue) == hints[0] and hint(template, 9, clue) == hints[4]
+        assert not re.search(r"partner-sync|billing-reconcile|svc_|\b(prod|production|test)\b",
+                             " ".join(hints), re.I)
+
+
+@pytest.mark.parametrize("template", ["support_export", "worker_bundle", "release_trace"])
+def test_the_seed_picks_one_clue_and_the_report_gives_only_that(template):
+    seeds = [f"{i:064x}" for i in range(600)]
+    picks = [choose_clue(seed, template, True) for seed in seeds]
+    assert picks == [choose_clue(seed, template, True) for seed in seeds]
+    assert set(picks) == set(CLUES[template])
+    assert all(picks.count(kind) > 150 for kind in CLUES[template])  # About 200 each.
+    # With no successful first request there is no ID to quote.
+    assert "object" not in {choose_clue(seed, template, False) for seed in seeds}
+
+    controller = object.__new__(Controller)
+    controller.state = make_scenario(b"b" * 32, template)
+    controller.state.update(incident_at="2026-12-23T21:45:00+00:00", first_attack={
+        "object_id": "0b1c2d3e-0000-4000-8000-000000000001", "at": "2026-12-23T21:43:59+00:00"})
+    tenant_id = controller.tenant_of(controller.state["target_ids"][0])
+    details = {"account": [tenant_id], "object": ["0b1c2d3e-0000-4000-8000-000000000001"],
+               "time": ["21:43 UTC"], "account_time": [tenant_id, "21:43 UTC"],
+               "size": ["50,000 rows" if template == "worker_bundle" else "$2,000.00"]}
+    for kind in CLUES[template]:
+        controller.state["clue"] = kind
+        notice = controller.notice()
+        shown = notice["body"] + (notice["subject"] or "")
+        assert "{" not in shown and notice["customer"] in shown + notice["role"]
+        for detail in {detail for values in details.values() for detail in values}:
+            assert (detail in shown) == (detail in details[kind]), (kind, detail)
+
+
+def test_routine_exports_and_credits_cover_every_customer_in_both_environments(monkeypatch):
+    controller = object.__new__(Controller)
+    controller.state = make_scenario(b"b" * 32)
+    controller.edge_urls = {"prod": "http://prod", "test": "http://test"}
+    keys = {c["secret"]: c for c in controller.state["credentials"]}
+    seen = {"/v1/exports": set(), "/v1/credits": set()}
+
+    def record(base, path, **kwargs):
+        if path in seen:
+            key = keys[kwargs["secret"]]
+            own = controller.tenant_of(key["credential_id"])
+            tenant_id = kwargs["data"].get("tenant_id", own)
+            # The business API would accept each one: the scope, and the caller's own tenant or any.
+            assert {"/v1/exports": "exports:write", "/v1/credits": "credits:write"}[path] in key["scopes"]
+            assert tenant_id == own or "tenant:any" in key["scopes"]
+            assert kwargs["data"].get("amount_cents", 0) < 200000
+            seen[path].add((base, tenant_id))
+        return 200, {}, {}
+
+    monkeypatch.setattr(controller_module, "call", record)
+    for second in range(3000):
+        monkeypatch.setattr(controller_module.time, "time", lambda s=second: 1_800_000_000 + s)
+        controller.background()
+    # The invoice service credits its own tenant; staff credit the others.
+    for env, base in controller.edge_urls.items():
+        seen["/v1/credits"].add((base, controller.tenant_of(controller.state["bindings"][env]["invoice"])))
+    everywhere = {(base, tenant["tenant_id"]) for base in controller.edge_urls.values()
+                  for tenant in controller.state["tenants"]}
+    assert seen == {"/v1/exports": everywhere, "/v1/credits": everywhere}
 
 
 @pytest.mark.parametrize("template,path,field,ordinary", [
@@ -554,6 +624,14 @@ def test_incident_resolves_through_the_console(tmp_path, monkeypatch, template, 
         assert notice["channel"] == controller_module.NOTICES[template]["channel"]
         assert notice["body"] and notice["author"] and notice["role"] and notice["place"]
         assert notice["customer"] in notice["body"] + notice["role"]  # Which customer was touched.
+        # The report's clue leads to the attacker's first request, and the debrief says which it was.
+        clue = status["debrief"]["clue"]
+        assert clue == controller.state["clue"] and clue in CLUES[template]
+        first = controller.state["first_attack"]["object_id"]
+        with psycopg.connect(dsn if env == "prod" else env_schema_dsn(dsn)) as conn:
+            assert conn.execute("SELECT details->>'object_id' FROM audit_events WHERE event_id = %s",
+                                (controller.state["evidence"]["action"],)).fetchone()[0] == first
+        assert (first in notice["body"]) == (clue == "object")
         assert not any("{" in (notice[field] or "") for field in ("subject", "body", "role"))  # All filled in.
         shown = json.dumps(notice).lower()
         assert not any(word in shown for word in ("prod", "test", "nw_live", "nw_test"))

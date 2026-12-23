@@ -396,7 +396,7 @@ a.tool:focus-visible {
     font-size: 12px;
 }
 
-/* The three ways a workload reads its key: each a labelled group under Remediate. */
+/* The three ways a workload reads its key: each a labelled group under Confirm and fix. */
 .guide dl.workloads {
     margin: 12px 0;
 }

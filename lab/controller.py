@@ -228,7 +228,8 @@ FAILED_RUN_ALLOWANCE = {"prod": 0, "test": 1}
 # How the problem is first reported differs by scenario: a customer's support ticket, an
 # engineer's message in an internal channel, or a manager's email. No report names the
 # environment: finding it is part of the work. Reporters are never principals, so a name in a
-# report is not a lead to a key. {customer} is the tenant whose data or account was touched.
+# report is not a lead to a key. {customer} is the tenant whose data or account was touched, and
+# {clue} is the one detail this reporter gives (see CLUES).
 REPORTER_FIRST = ("Dana", "Ari", "Jules", "Imani", "Noor", "Theo", "Lena", "Malik")
 REPORTER_LAST = ("Ortiz", "Lindqvist", "Brennan", "Haddad", "Iwata", "Moreau", "Novak", "Reyes")
 NOTICES = {
@@ -236,22 +237,87 @@ NOTICES = {
         "channel": "ticket", "role": None, "place": "Customer support",
         "subject": "An export we didn't start",
         "body": "Hi, our account activity shows a full data export that nobody on our team started. "
-                "We haven't given anyone new access. Can you find out who ran it and make sure it "
+                "{clue} We haven't given anyone new access. Can you find out who ran it and make sure it "
                 "can't happen again?"},
     "worker_bundle": {
         "channel": "chat", "role": "Data platform engineer", "place": "#data-platform",
         "subject": None,
-        "body": "Heads up: an export for {customer} just finished with 50,000 rows. Their scheduled "
-                "exports are about 1,200 rows, and nobody on our side started this one. Can whoever "
-                "is on call take a look?"},
+        "body": "Heads up: {clue} Can whoever is on call take a look?"},
     "release_trace": {
         "channel": "email", "role": "Finance operations manager", "place": "Platform on-call",
         "subject": "Unapproved credit on {customer}",
-        "body": "Hi team,\n\nOur reconciliation just flagged a $2,000.00 credit on {customer}'s "
-                "account, approved a few minutes ago. Nobody in finance approved it, and credits that "
-                "size need my sign-off. Can you find out where it came from and make sure it can't "
+        "body": "Hi team,\n\nOur reconciliation just flagged {clue} Nobody in finance approved it, "
+                "and it needed my sign-off. Can you find out where it came from and make sure it can't "
                 "happen again?\n\nThanks,\n{first}"},
 }
+# The one detail each report gives, picked by the scenario's seed. A reporter gives only what they
+# could know: never the environment, the caller, the source or the leak. Each has the first hint
+# that goes with it, which says where in the logs such a detail lives. "object" quotes the ID of
+# the attacker's first export or credit, so it needs that request to have succeeded.
+CLUES = {
+    "support_export": {
+        "account": {"text": "Our account ID is {tenant_id}.",
+                    "hint": "The customer gave their account ID. Which log event records an export, and which of its fields say whose data it was and who ran it?"},
+        "object": {"text": "It's listed as export {object_id}.",
+                   "hint": "The customer gave the export's ID. Which field of an export's log event holds it, and which one says who ran it?"},
+        "time": {"text": "It's listed as starting at {time} UTC.",
+                 "hint": "The customer gave a time. Set the log browser's time range to a few minutes around it. Which field of an export's log event says who ran it?"},
+    },
+    "worker_bundle": {
+        "size": {"text": "an export for {customer} just finished with 50,000 rows. Their scheduled exports are about 1,200 rows, and nobody on our side started this one.",
+                 "hint": "The message gives the size of the export. Which log event records an export, and which of its fields hold the row count and the caller?"},
+        "object": {"text": "an export for {customer} just finished that nobody on our side started. It's export {object_id}.",
+                   "hint": "The message gives the export's ID. Which field of an export's log event holds it, and which ones hold the row count and the caller?"},
+        "time": {"text": "an export for {customer} that started around {time} UTC was far larger than their scheduled ones, and nobody on our side started it.",
+                 "hint": "The message gives a time. Set the log browser's time range to a few minutes around it. Which fields of an export's log event hold the row count and the caller?"},
+    },
+    "release_trace": {
+        "size": {"text": "a $2,000.00 credit on {customer}'s account, approved a few minutes ago.",
+                 "hint": "The email gives the size of the credit. Which log event records a credit, and which of its fields hold the amount, in cents, and the caller?"},
+        "object": {"text": "a credit on {customer}'s account, approved a few minutes ago. Its credit ID is {object_id}.",
+                   "hint": "The email gives the credit's ID. Which field of a credit's log event holds it, and which ones hold the amount, in cents, and the caller?"},
+        "account_time": {"text": "a credit on {customer}'s account ({tenant_id}), approved around {time} UTC.",
+                         "hint": "The email gives an account ID and a time. Which fields of a credit's log event hold the account, the amount, in cents, and the caller?"},
+    },
+}
+
+
+def choose_clue(seed: str, template: str, with_object: bool) -> str:
+    """Pick the detail a report gives from its scenario's seed, each as likely as the others."""
+    kinds = [kind for kind in CLUES[template] if with_object or kind != "object"]
+    return random.Random(seed + ":clue").choice(kinds)
+
+
+# Five hints, one per step of the guide in the Room: scope, compare, pivot, trace, confirm and fix.
+# Each asks the question an investigator would ask next. None names the caller or the environment.
+# The first depends on what the report says, so it comes with the report's clue; these follow it.
+HINTS = {
+    "support_export": [
+        "Several callers export data. Read the caller's name in each line: whose job has nothing to do with exports?",
+        "Take the request ID of one odd export and search for it across every stream. What does the gateway's line say about where the request came from?",
+        "That source did something else just before its first export: it downloaded a diagnostic capture. Read the same path yourself with curl from the edge-01 terminal. Whose request was captured?",
+        "The capture's User-Agent names the service that sent the request. It runs on edge-01 under systemd, and its unit says which file holds its key. The prior sample in the capture has already expired.",
+    ],
+    "worker_bundle": [
+        "Compare row counts with the routine exports. The caller may look ordinary: what about its request is not?",
+        "Take the request ID of one oversized export and search for it across every stream. Does it come from the same source as that caller's routine requests?",
+        "That source did something else just before its first export: it downloaded a support bundle. Read the same path yourself with curl from the edge-01 terminal, and count the keys in it.",
+        "The bundle names each key by the service that uses it. Check every key in it: more than one may still work, and the prior sample has expired. Each service reads its key from a Kubernetes Secret.",
+    ],
+    "release_trace": [
+        "Several callers approve credits. Compare the amounts, then read the caller's name: is approving credits its job?",
+        "Take the request ID of one odd credit and search for it across every stream. What does the gateway's line say about where the request came from?",
+        "That source did something else just before its first credit: it downloaded a CI run's log. Open the same run in CI. Which step printed something it shouldn't have?",
+        "The debug step printed the key base64-encoded, so decode it before you hash it. The pipeline reads its key from a repository secret when each run starts.",
+    ],
+}
+
+
+def hint(template, tier, clue):
+    hints = [CLUES[template][clue]["hint"], *HINTS[template]]
+    return hints[max(0, min(len(hints), tier) - 1)]
+
+
 RULES = ["Change only keys that were exposed. Rolling or revoking any other key, in either environment, ends the exercise as failed.",
          "Keep clients working. In production, a service or pipeline rejected before it uses its new key fails the exercise. In test, a service may be disrupted for under a minute and a pipeline may fail one run."]
 
@@ -758,10 +824,19 @@ class Controller:
                 unknown = derive(bytes.fromhex(self.state["seed"]), f"unknown{index}", key_env(key["secret"]))
                 call(edge, "/v1/whoami", secret=unknown, request_id=uuid.uuid4().hex)
             if index % 11 == 0:
+                # On-call staff export for every customer, so an account ID narrows a search for
+                # an export without singling one out.
                 privileged = next(c for c in active if "exports:write" in c["scopes"]
                                   and c.get("env", "prod") == key_env(key["secret"]))
                 call(edge, "/v1/exports", method="POST", secret=privileged["secret"],
-                     data={"tenant_id": self.state["tenants"][0]["tenant_id"]},
+                     data={"tenant_id": random.choice(self.state["tenants"])["tenant_id"]},
+                     request_id=uuid.uuid4().hex)
+            if index % 11 == 5:
+                # Staff approve credits for their own customers, which are not the invoice
+                # service's, so an account ID does not single out a credit either.
+                approver = random.choice([c for c in active if "credits:write" in c["scopes"]])
+                call(self.edge_for(approver["secret"]), "/v1/credits", method="POST",
+                     secret=approver["secret"], data={"amount_cents": random.randint(5, 50) * 100},
                      request_id=uuid.uuid4().hex)
             if index % 13 == 0:
                 call(edge, "/v1/orders", method="POST", secret=key["secret"],
@@ -784,9 +859,11 @@ class Controller:
             self.leak_pipeline_run()
         else:
             self.leak_artifact()
+        # The first request comes before the report, which may quote its ID or time.
+        self.attack()
+        self.state["clue"] = self.clue()
         self.state["phase"] = "incident"
         self.state["incident_at"] = utcnow().isoformat()
-        self.attack()
         self.state["logs_ready"] = self.evidence_indexed()
         self.save()
 
@@ -856,6 +933,7 @@ class Controller:
         self.post_event({"stream": "ci-access", "service": "forgejo", "host": "ops-01", "env": env,
                          "event": "run_log_downloaded", "outcome": "success", "event_id": event_id,
                          "request_id": uuid.uuid4().hex, "source_label": self.state["source_label"],
+                         "_msg": f"anonymous downloaded the log of run {run['number']}",
                          "user": "anonymous", "repository": ci_module.REPO, "run": run["number"],
                          "path": "/ci" + path})
         self.state["evidence"]["leak"] = event_id
@@ -875,6 +953,7 @@ class Controller:
             data["row_count"] = 50000
         if operation == "credit":
             data["amount_cents"] = 200000
+        started = utcnow().isoformat()
         try:
             status, result, _ = call(self.edge_for(target["secret"]), path, method="POST", data=data,
                                       secret=target["secret"], request_id=uuid.uuid4().hex,
@@ -885,6 +964,7 @@ class Controller:
         if status == 200:
             self.state["last_attack_success"] = utcnow().isoformat()
             self.state["evidence"].setdefault("action", result["event_id"])
+            self.state.setdefault("first_attack", {"object_id": result["id"], "at": started})
         self.save()
 
     # Key console: the learner's only way to change keys. Every change goes to the key service
@@ -1295,6 +1375,11 @@ class Controller:
                 pass
         return leak
 
+    def clue(self):
+        """Which detail the report gives. Fixed when the incident begins."""
+        return self.state.get("clue") or choose_clue(
+            self.state["seed"], self.state["template"], bool(self.state.get("first_attack")))
+
     def notice(self):
         """The report that opens the incident, once it has begun."""
         if not self.state.get("incident_at"):
@@ -1307,7 +1392,12 @@ class Controller:
         first, last = rng.choice(REPORTER_FIRST), rng.choice(REPORTER_LAST)
         reference = "T-" + str(rng.randint(1000, 9999))
         notice = NOTICES[self.state["template"]]
-        fill = {"customer": customer, "first": first}
+        attack = self.state.get("first_attack") or {}
+        at = datetime.fromisoformat(attack.get("at") or self.state["incident_at"])
+        fill = {"customer": customer, "first": first, "tenant_id": tenant_id,
+                "object_id": attack.get("object_id"),
+                "time": at.astimezone(timezone.utc).strftime("%H:%M")}
+        fill["clue"] = CLUES[self.state["template"]][self.clue()]["text"].format(**fill)
         return {"channel": notice["channel"], "author": first + " " + last,
                 # A customer writes as their organization; staff write in their role.
                 "role": notice["role"] or customer, "place": notice["place"],
@@ -1318,18 +1408,12 @@ class Controller:
 
     def public_status(self):
         phase = self.state["phase"]
-        lead = {
-            "support_export": "Compare successful tenant exports, then follow a request ID to the gateway.",
-            "worker_bundle": "Compare successful tenant exports and check the row count.",
-            "release_trace": "Compare successful credit approvals and check the amount.",
-        }[self.state["template"]]
         event = "credit_approved" if self.state["template"] == "release_trace" else "tenant_export"
         result = {"phase": phase, "scenario_number": self.state.get("scenario_number", 1),
                   "started_at": self.state["started_at"], "incident_at": self.state["incident_at"],
                   "logs_ready": bool(self.state.get("logs_ready")),
                   "notice": self.notice() if phase != "provisioning" else None,
-                  "lead": {"instruction": lead,
-                           "query": f"stream:platform-audit event:{event} outcome:success"},
+                  "lead": {"query": f"stream:platform-audit event:{event} outcome:success"},
                   "rules": RULES,
                   # The platform CI, when this lab runs one: the Room links to its repository.
                   "ci_url": f"/ci/{ci_module.REPO}" if self.ci else None,
@@ -1342,6 +1426,7 @@ class Controller:
             result["debrief"] = {"outcome": self.state.get("outcome"),
                                  "template": self.state["template"], "seed": self.state["seed"],
                                  "env": self.state.get("env", "prod"),
+                                 "clue": self.clue(),
                                  "compromised_keys": summary.get("compromised_keys", []),
                                  "actions": summary.get("actions", []),
                                  "disruption": summary.get("disruption", []),
@@ -1446,15 +1531,10 @@ class Handler(BaseHTTPRequestHandler):
         except (RuntimeError, URLError, OSError, KeyError):
             return self.respond(503, {"error": "key_service_unavailable"})
         if self.path == "/api/hint":
-            phase = self.controller.state["phase"]
+            state = self.controller.state
             tier = int(self.headers.get("X-Hint-Tier", "1"))
-            final_hint = {"support_export": "The diagnostic capture behind the odd export holds a full key, and its User-Agent names the service that sent it. That service runs on edge-01 under systemd; its unit says which file holds its key, and it reads that file only when it starts.",
-                          "worker_bundle": "The support bundle names keys by the service that uses them. A service reads its key from its Secret: patch it and restart before you revoke the old key.",
-                          "release_trace": "Someone downloaded a CI run's log just before the credit. A debug step printed a key there, base64-encoded, so decode it before you hash it. The pipeline reads its key from a repository secret when each run starts."}[self.controller.state["template"]]
-            hints = ["Compare privileged actions against normal activity, and note which environment each came through.",
-                     "Follow the unusual request's ID to its gateway line: the key hint and env say what to look for. Hash the full key you find and search for it in the key console.",
-                     final_hint]
-            return self.respond(200, {"hint": hints[max(0, min(2, tier - 1))] if phase == "incident" else "Start the exercise first."})
+            return self.respond(200, {"hint": hint(state["template"], tier, self.controller.clue()) if state["phase"] == "incident"
+                                      else "Start the exercise first."})
         return self.respond(404, {"error": "not_found"})
 
 

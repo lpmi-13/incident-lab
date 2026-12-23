@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from lab.client import work_once
+from lab.client import route, work_once
 from tests.helpers import serve
 
 
@@ -74,6 +74,16 @@ def test_a_bound_key_is_sent(tmp_path, gateway_url):
     assert sent["auth"] == "Bearer nw_live_" + "a" * 32
     assert json.loads(sent["body"])["tenant_id"] == "tenant_a"
     assert "nw_live_" not in json.dumps(record)  # The client line never carries the key.
+
+
+def test_exports_and_credits_are_occasional_but_the_client_keeps_calling(tmp_path, gateway_url):
+    for service, path in (("export", "/v1/exports"), ("invoice", "/v1/credits")):
+        assert [route(service, tick)[0] for tick in range(6)] == [path, *["/v1/catalog"] * 4, path]
+    assert {route("checkout", tick) for tick in range(6)} == {("/v1/orders", "POST")}
+    bind(tmp_path / "binding", "nw_live_" + "a" * 32)
+    record = work_once("export", gateway_url, tmp_path / "binding", tick=1)
+    assert record["message"] == "export: GET /v1/catalog succeeded"
+    assert (Recorder.requests[0]["method"], Recorder.requests[0]["path"]) == ("GET", "/v1/catalog")
 
 
 def test_an_empty_key_is_still_sent_and_its_rejection_logged(tmp_path, gateway_url):

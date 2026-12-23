@@ -9,7 +9,7 @@ import {Guide} from './Guide'
 import {Notice} from './Notice'
 import {summarize} from './text'
 
-const HINTS = 3
+const HINTS = 5
 const CHECK_LABEL: Record<string, string> = {
     customer_journey: 'Customer requests',
     key_api: 'Key service',
@@ -21,12 +21,22 @@ const CHECK_LABEL: Record<string, string> = {
     dependencies: 'Service checks',
 }
 
-/** A filtered search in the log browser, opened in a new tab. */
-export function logsHref(query: string): string {
+/** The log browser's own relative ranges, shortest first: minutes, duration and preset name. */
+const RANGES: Array<[number, string, string]> = [
+    [30, '30m', 'last_30_minutes'], [60, '1h', 'last_1_hour'], [180, '3h', 'last_3_hours'],
+    [360, '6h', 'last_6_hours'], [720, '12h', 'last_12_hours'], [1440, '24h', 'last_24_hours'],
+]
+/** How far before the report the search must reach, so the lead-up to the incident stays in view. */
+const LEAD_UP_MINUTES = 5
+
+/** A filtered search in the log browser that reaches back past `since`, opened in a new tab. */
+export function logsHref(query: string, since: string | null, now = Date.now()): string {
     const url = new URL('/select/vmui/', window.location.href)
     if (url.hostname.endsWith('.iximiuz.com')) url.protocol = 'https:'
+    const minutes = since ? (now - Date.parse(since)) / 60_000 + LEAD_UP_MINUTES : 0
+    const [, duration, preset] = RANGES.find(([length]) => length >= minutes) ?? RANGES[RANGES.length - 1]
     url.hash = '/?' + new URLSearchParams({
-        query, 'g0.range_input': '30m', 'g0.relative_time': 'last_30_minutes', view: 'table',
+        query, 'g0.range_input': duration, 'g0.relative_time': preset, view: 'table',
     })
     return url.href
 }
@@ -71,7 +81,7 @@ export function RoomApp() {
     const phase = status?.phase ?? null
     const inProgress = phase === 'ready' || phase === 'baseline' || phase === 'incident'
     const logsReady = Boolean(status?.logs_ready) && phase !== 'provisioning' && phase !== 'ready' && phase !== 'baseline'
-    const flagged = status && logsReady ? logsHref(status.lead.query) : null
+    const flagged = status && logsReady ? logsHref(status.lead.query, status.incident_at) : null
     const summary = status ? summarize(status) : null
 
     async function nextHint() {
@@ -182,8 +192,8 @@ export function RoomApp() {
                                     </button>
                                 ) : <p className="muted">That's every hint.</p>}
                             </div>
-                            {hints.length > 0 && <Guide instruction={status.lead.instruction} logsHref={flagged}
-                                                        ciUrl={status.ci_url} hints={hints} rules={status.rules}/>}
+                            {hints.length > 0 && <Guide logsHref={flagged} ciUrl={status.ci_url} hints={hints}
+                                                        rules={status.rules}/>}
                         </section>
                     )}
                     <p className="room-footnote">

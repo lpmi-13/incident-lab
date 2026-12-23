@@ -45,7 +45,7 @@ def main():
                 "playground": {"networks": [{"name": "local", "subnet": "172.16.0.0/24"}],
                                "machines": machines,
                                "tabs": [{"id": "room", "kind": "http-port", "name": "Room", "machine": "ops-01",
-                                         "number": 8080},
+                                         "number": 8080, "active": True},
                                         {"id": "terminal-edge-01", "kind": "terminal", "name": "edge-01",
                                          "machine": "edge-01"}],
                                "initTasks": {"wait_for_room": {"name": "wait_for_room", "machine": "ops-01",

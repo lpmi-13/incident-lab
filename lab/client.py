@@ -24,17 +24,28 @@ ROUTES = {"checkout": ("/v1/orders", "POST"),
           "invoice": ("/v1/credits", "POST"),
           "catalog": ("/v1/catalog", "GET"),
           "export": ("/v1/exports", "POST")}
+# Exports and credits are occasional work. In between, their clients read the catalog, so every
+# client still calls the gateway every few seconds: key use and outages show up just as quickly.
+CATALOG = ("/v1/catalog", "GET")
+OCCASIONAL = ("export", "invoice")
+OCCASIONAL_EVERY = 5
 
 
-def work_once(service, endpoint, binding_dir):
+def route(service, tick):
+    """What a client does on its nth request: (path, method)."""
+    return CATALOG if service in OCCASIONAL and tick % OCCASIONAL_EVERY else ROUTES[service]
+
+
+def work_once(service, endpoint, binding_dir, tick=0):
     """One request with the bound key: its client line, or None while no key is bound yet."""
-    path, method = ROUTES[service]
+    path, method = route(service, tick)
     try:
         key = (binding_dir / "api_key").read_text(encoding="utf-8").strip()
     except FileNotFoundError:
         return None
     request_id = uuid.uuid4().hex
     line = {"stream": "client", "service": service, "event": "legitimate_work", "request_id": request_id}
+    work = f"{service}: {method} {path}"
     try:
         tenant_id = (binding_dir / "tenant_id").read_text(encoding="utf-8").strip()
         data = json.dumps({"tenant_id": tenant_id, "amount_cents": 750}).encode() if method == "POST" else None
@@ -44,11 +55,13 @@ def work_once(service, endpoint, binding_dir):
                                "X-Request-ID": request_id})
         with urlopen(req, timeout=5) as response:
             response.read()
-        return {**line, "outcome": "success"}
+        return {**line, "outcome": "success", "message": work + " succeeded"}
     except HTTPError as exc:
-        return {**line, "outcome": "failed", "status": exc.code}
+        return {**line, "outcome": "failed", "status": exc.code,
+                "message": f"{work} failed (HTTP {exc.code})"}
     except (URLError, OSError, ValueError) as exc:
-        return {**line, "outcome": "failed", "error_type": type(exc).__name__}
+        return {**line, "outcome": "failed", "error_type": type(exc).__name__,
+                "message": f"{work} failed ({type(exc).__name__})"}
 
 
 def main():
@@ -57,12 +70,14 @@ def main():
     service = os.environ["SERVICE_NAME"]
     endpoint = os.environ.get("API_URL", "http://api-gateway")
     binding_dir = Path(os.environ.get("BINDING_DIR", "/run/binding"))
+    tick = 0
     while True:
-        record = work_once(service, endpoint, binding_dir)
+        record = work_once(service, endpoint, binding_dir, tick)
         if record is None:
             time.sleep(1)  # Look again soon: the key arrives with the first scenario.
             continue
         print(json.dumps(record), flush=True)
+        tick += 1
         time.sleep(3)
 
 

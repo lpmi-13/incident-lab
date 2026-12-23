@@ -106,6 +106,13 @@ def test_every_forwarded_event_carries_an_environment(path, line, expected):
     assert log_forwarder.parse(line, path, "node")["env"] == expected
 
 
+def test_a_forwarded_event_is_summarized_by_its_own_message():
+    path = "/var/log/nginx/access.log"
+    event = log_forwarder.parse('{"event":"gateway_request","message":"GET /v1/catalog 200"}', path, "node")
+    assert event["_msg"] == "GET /v1/catalog 200" and "message" not in event
+    assert log_forwarder.parse('{"event":"gateway_request"}', path, "node")["_msg"] == "gateway_request"
+
+
 def test_diagnostics_access_events_name_the_artifact_environment(tmp_path, capfd):
     DiagnosticsHandler.directory = tmp_path / "diagnostics"
     DiagnosticsHandler.admin_token = "private-test-token"

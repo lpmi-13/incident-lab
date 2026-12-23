@@ -159,6 +159,7 @@ class Handler(BaseHTTPRequestHandler):
                           "stream": "edge-diagnostics", "service": "edge-01",
                           "env": data.get("env", "prod"),
                           "event": "artifact_accessed", "outcome": "success",
+                          "message": name + " downloaded",
                           "event_id": event_id, "request_id": request_id,
                           "artifact_id": name}), flush=True)
         self.respond(200, {"artifact_id": name, "content": data["content"]}, request_id, event_id)

@@ -298,6 +298,21 @@ This file is the local handoff record. Update it immediately after each discrete
   - `e2e/local_stack.py` passed four times in a row (twice in each environment) after the debrief fix. Before it, one failure in eight runs.
 - Committed by the user as `e57de29`, published as v10 and checked live on 2026-12-15 (see the live validation history).
 
+### 2026-12-23 — Easier investigation entry point (local only)
+
+- Log events carry a readable `message` (who did what, to which tenant; method, path, status and source at the gateway), which the forwarder stores as `_msg`. A `| fields` or `| stats` query was rejected: the log browser's table then shows only an empty `_msg` column.
+- The export and invoice clients export or credit on every fifth call (about every 15 seconds) and read the catalog in between, so key-use and outage checks still see a call every few seconds.
+- The Room's log link picks the shortest preset range that reaches five minutes before the report, so the one-time leak download stays in view (up to 24 hours).
+- Five hints replace three: scope, compare, pivot, trace, confirm and fix. `lead.instruction` is gone from `/api/status`.
+- Check: 120 Python tests and 24 UI tests passed, with type checks and a UI build. The gateway log format was checked in the edge v12 image, and the table view in the ops v12 image's VictoriaLogs with synthetic data. The local end-to-end check is in the next entry; a live run is still to do.
+
+### 2026-12-23 — One seed-picked clue per report (local only)
+
+- `CLUES` holds three details per report type, each with its own first hint: account ID, export ID or time (ticket); row count, export ID or time (chat); amount, credit ID, or account ID with time (email). The seed picks one with equal chances. An export or credit ID is offered only when the attacker's first request succeeded. The debrief names the clue.
+- `trigger()` now sends the attacker's first request before it opens the incident, so the report can quote that request.
+- Background staff exports go to all three customers in both environments. Staff also approve small credits for their own customers (North Quay and Blue Finch), beside the invoice service's for Elm Works; no key gained a scope.
+- Check: 124 Python and 24 UI tests, type checks, and all five `:dev` images rebuilt. `e2e/local_stack.py` passed for Support export (production and test) and Release trace (test); it now also checks gateway messages and the clue. It has no log forwarder or k3s, so the forwarded `_msg` lines, the 15-second client cadence and the Worker bundle's remediation still need a live run. Its host ports (such as 53080) fall in the ephemeral range, so a run can fail at start with `address already in use`; rerun it.
+
 ## Live validation history
 
 Task 4B substrate and Task 5B live scenario checks are complete; dated results follow.

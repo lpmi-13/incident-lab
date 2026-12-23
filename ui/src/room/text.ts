@@ -1,6 +1,11 @@
-import type {Debrief, Env, Leak, Outcome, OutageDetail, RoomStatus, WrongKeyDetail} from '../lib/types'
+import type {Clue, Debrief, Env, Leak, Outcome, OutageDetail, RoomStatus, WrongKeyDetail} from '../lib/types'
 
 export const ENV_WORD: Record<Env, string> = {prod: 'production', test: 'test'}
+
+export const CLUE_WORD: Record<Clue, string> = {
+    account: 'an account ID', object: 'the ID of the export or credit', time: 'a time', size: 'a size',
+    account_time: 'an account ID and a time',
+}
 
 const FACT_TEXT: Record<string, string> = {
     'an exposed key is still accepted': 'An exposed key still works at the gateway.',

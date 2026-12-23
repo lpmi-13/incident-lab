@@ -9,8 +9,8 @@ const UNIT_RESTART = 'sudo systemctl restart SERVICE@ENV'
 const JOURNAL = 'journalctl -u SERVICE@ENV -n 20 --no-pager'
 
 /** Reveal the guide one step at a time as the learner requests hints. */
-export function Guide({instruction, logsHref, ciUrl, hints, rules}: {
-    instruction: string; logsHref: string | null; ciUrl: string | null; hints: string[]; rules: string[]
+export function Guide({logsHref, ciUrl, hints, rules}: {
+    logsHref: string | null; ciUrl: string | null; hints: string[]; rules: string[]
 }) {
     return (
         <section className="guide" aria-labelledby="guide-title">
@@ -18,42 +18,65 @@ export function Guide({instruction, logsHref, ciUrl, hints, rules}: {
             <ol>
                 {hints.length >= 1 &&
                 <li>
-                    <h3>Investigate</h3>
-                    <p className="guide-aim">Find the requests behind the report.</p>
+                    <h3>Scope</h3>
+                    <p className="guide-aim">Turn the report into something you can search for.</p>
                     <p className="scenario-hint">{hints[0]}</p>
                     <p>
-                        {instruction}{' '}
                         {logsHref
                             ? <a href={logsHref} target="_blank" rel="noopener">Open the flagged activity in the logs.</a>
-                            : 'The flagged activity opens once its logs are indexed.'}
-                    </p>
-                    <p>
-                        Search a value to follow it, for example <code>request_id:"VALUE"</code> or{' '}
-                        <code>key_hint:"VALUE"</code>. Routine privileged work and rejected requests are in the logs too.
+                            : 'The flagged activity opens once its logs are indexed.'}{' '}
+                        It holds every successful action of this kind, routine work included. Expand a line to see
+                        its fields.
                     </p>
                 </li>}
                 {hints.length >= 2 &&
                 <li>
-                    <h3>Isolate</h3>
-                    <p className="guide-aim">Find the exposed key.</p>
+                    <h3>Compare</h3>
+                    <p className="guide-aim">Find the request that doesn't fit.</p>
                     <p className="scenario-hint">{hints[1]}</p>
                     <p>
-                        The gateway line shows only the key's environment prefix and last four characters, and which
-                        environment the request came through. Find where the full key leaked, and note whether that
-                        copy is still there for others to read: a leak can outlast the fix. Then hash the key in the{' '}
-                        <span className="nowrap">edge-01</span> terminal:
-                    </p>
-                    <CopyField value={HASH} label="Command to hash a key"/>
-                    <p>
-                        Search for the hash in the <a href="/console/" target="_blank" rel="noopener">key console</a>. It
-                        matches exactly one key. Owners hold several keys, with the same names in production and test.
+                        Add a field to the search to narrow it, for example <code>principal_id:"VALUE"</code>, or put{' '}
+                        <code>!</code> in front to hide what you have ruled out. Note which environment the odd request
+                        came through.
                     </p>
                 </li>}
                 {hints.length >= 3 &&
                 <li>
-                    <h3>Remediate</h3>
-                    <p className="guide-aim">Replace the key without cutting off the client that uses it.</p>
+                    <h3>Pivot</h3>
+                    <p className="guide-aim">Follow that request to where it came from.</p>
                     <p className="scenario-hint">{hints[2]}</p>
+                    <p>
+                        Replace the whole search with <code>request_id:"VALUE"</code>. The gateway's line adds{' '}
+                        <code>source_label</code>, and <code>key_hint</code>: the key's environment prefix and last
+                        four characters.
+                    </p>
+                </li>}
+                {hints.length >= 4 &&
+                <li>
+                    <h3>Trace</h3>
+                    <p className="guide-aim">Find where the key leaked.</p>
+                    <p className="scenario-hint">{hints[3]}</p>
+                    <p>
+                        Search <code>source_label:"VALUE"</code> and look at the earliest lines. If they are missing,
+                        widen the time range to before the report. Note whether the leaked copy is still there for
+                        others to read: a leak can outlast the fix.
+                    </p>
+                </li>}
+                {hints.length >= 5 &&
+                <li>
+                    <h3>Confirm and fix</h3>
+                    <p className="guide-aim">Prove which key it is, then replace it without cutting off its client.</p>
+                    <p className="scenario-hint">{hints[4]}</p>
+                    <p>
+                        Check that the full key's prefix and last four characters match the gateway's key hint. Then
+                        hash it in the <span className="nowrap">edge-01</span> terminal:
+                    </p>
+                    <CopyField value={HASH} label="Command to hash a key"/>
+                    <p>
+                        Search for the hash in the <a href="/console/" target="_blank" rel="noopener">key console</a>. It
+                        matches exactly one key; the last four characters alone find nothing there. Owners hold several
+                        keys, with the same names in production and test.
+                    </p>
                     <div className="hint-rules">
                         <strong>Keep in mind</strong>
                         <ul>{rules.map((rule) => <li key={rule}>{rule}</li>)}</ul>

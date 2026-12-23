@@ -1,7 +1,7 @@
 import {fireEvent, render, screen, waitFor, within} from '@testing-library/react'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import type {Debrief, Notice, RoomStatus} from '../lib/types'
-import {RoomApp} from './RoomApp'
+import {logsHref, RoomApp} from './RoomApp'
 
 const RECEIVED = new Date(Date.now() - 4 * 60_000).toISOString()
 
@@ -26,8 +26,7 @@ function status(overrides: Partial<RoomStatus>): RoomStatus {
     return {
         phase: 'incident', scenario_number: 3, started_at: null, incident_at: RECEIVED,
         logs_ready: true, notice: NOTICES.email,
-        lead: {instruction: 'Compare successful credit approvals and check the amount.',
-               query: 'stream:platform-audit event:credit_approved outcome:success'},
+        lead: {query: 'stream:platform-audit event:credit_approved outcome:success'},
         rules: RULES, ci_url: '/ci/platform/billing-jobs', session_notice: 'Free-tier sessions may end after 20 minutes.',
         verification: {passed: false, facts: ['an exposed key is still accepted']},
         ...overrides,
@@ -38,7 +37,7 @@ const DEBRIEF: Debrief = {
     outcome: {result: 'failed', reason: 'wrong_key', detail: {
         credential_id: 'cred_' + '2'.repeat(16), owner: 'Quinn Patel', name: 'on-call 2', env: 'test',
         action: 'revoked', at: '2026-12-15T10:42:00.000Z'}},
-    template: 'release_trace', seed: 'ab'.repeat(32), env: 'prod',
+    template: 'release_trace', seed: 'ab'.repeat(32), env: 'prod', clue: 'account_time',
     compromised_keys: [{credential_id: 'cred_' + '1'.repeat(16), owner: 'billing-reconcile pipeline',
                         name: 'billing-reconcile primary', env: 'prod', kind: 'service'}],
     actions: [{credential_id: 'cred_' + '2'.repeat(16), owner: 'Quinn Patel', name: 'on-call 2', env: 'test',
@@ -148,20 +147,28 @@ describe('room', () => {
         render(<RoomApp/>)
         expect(await screen.findByText('Services and pipeline')).toBeInTheDocument()
         expect(screen.getByText(', failing')).toBeInTheDocument()
-        fireEvent.click(screen.getByRole('button', {name: 'Get a hint (1 of 3)'}))
-        expect(await screen.findByText('Hint number 1')).toBeInTheDocument()
-        expect(screen.getAllByRole('heading', {level: 3}).map((h) => h.textContent)).toEqual(['Investigate'])
-        expect(screen.queryByText(RULES[0])).not.toBeInTheDocument()
-        fireEvent.click(screen.getByRole('button', {name: 'Get a hint (2 of 3)'}))
-        expect(await screen.findByText('Hint number 2')).toBeInTheDocument()
-        expect(screen.getAllByRole('heading', {level: 3}).map((h) => h.textContent)).toEqual(['Investigate', 'Isolate'])
-        fireEvent.click(screen.getByRole('button', {name: 'Get a hint (3 of 3)'}))
-        expect(await screen.findByText("That's every hint.")).toBeInTheDocument()
-        expect(screen.getAllByRole('heading', {level: 3}).map((h) => h.textContent))
-            .toEqual(['Investigate', 'Isolate', 'Remediate'])
+        const steps = ['Scope', 'Compare', 'Pivot', 'Trace', 'Confirm and fix']
+        for (let shown = 1; shown <= steps.length; shown++) {
+            expect(screen.queryByText(RULES[0])).not.toBeInTheDocument()
+            fireEvent.click(screen.getByRole('button', {name: `Get a hint (${shown} of 5)`}))
+            expect(await screen.findByText('Hint number ' + shown)).toBeInTheDocument()
+            expect(screen.getAllByRole('heading', {level: 3}).map((h) => h.textContent)).toEqual(steps.slice(0, shown))
+        }
+        expect(screen.getByText("That's every hint.")).toBeInTheDocument()
         expect(screen.getByText(RULES[0])).toBeInTheDocument()
         expect(calls.filter((call) => call.path === '/api/hint').map((call) => call.headers['X-Hint-Tier']))
-            .toEqual(['1', '2', '3'])
+            .toEqual(['1', '2', '3', '4', '5'])
+    })
+
+    it.each([
+        [0, '30m', 'last_30_minutes'], [24, '30m', 'last_30_minutes'], [26, '1h', 'last_1_hour'],
+        [60, '3h', 'last_3_hours'], [5000, '24h', 'last_24_hours'],
+    ])('searches back past a report that is %i minutes old', (age, duration, preset) => {
+        const now = Date.parse('2026-12-23T21:00:00Z')
+        const href = logsHref('stream:platform-audit', new Date(now - age * 60_000).toISOString(), now)
+        const params = new URLSearchParams(new URL(href).hash.slice(3))
+        expect(params.get('g0.range_input')).toBe(duration)
+        expect(params.get('g0.relative_time')).toBe(preset)
     })
 
     it('ends the scenario after a confirmation and shows the debrief', async () => {
@@ -173,6 +180,7 @@ describe('room', () => {
         expect(await screen.findByRole('heading', {name: 'Ended before a fix'})).toBeInTheDocument()
         expect(calls.some((call) => call.path === '/api/end' && call.method === 'POST')).toBe(true)
         expect(screen.getByText('You made no key changes.')).toBeInTheDocument()
+        expect(screen.getByText("The report's starting clue was an account ID and a time.")).toBeInTheDocument()
         expect(screen.queryByRole('heading', {name: 'Working the incident'})).not.toBeInTheDocument()
     })
 
@@ -237,15 +245,19 @@ describe('room', () => {
 
     it('guides each kind of workload and links to the CI', async () => {
         const first = render(<RoomApp/>)
-        await screen.findByRole('button', {name: 'Get a hint (1 of 3)'})
-        fireEvent.click(screen.getByRole('button', {name: 'Get a hint (1 of 3)'}))
+        await screen.findByRole('button', {name: 'Get a hint (1 of 5)'})
+        fireEvent.click(screen.getByRole('button', {name: 'Get a hint (1 of 5)'}))
         await screen.findByText('Hint number 1')
-        fireEvent.click(screen.getByRole('button', {name: 'Get a hint (2 of 3)'}))
+        fireEvent.click(screen.getByRole('button', {name: 'Get a hint (2 of 5)'}))
         await screen.findByText('Hint number 2')
-        fireEvent.click(screen.getByRole('button', {name: 'Get a hint (3 of 3)'}))
+        fireEvent.click(screen.getByRole('button', {name: 'Get a hint (3 of 5)'}))
         const guide = (await screen.findByRole('heading', {name: 'Working the incident'})).closest('section')!
-        await within(guide).findByText('Hint number 3')
-        expect(guide.textContent).toContain('note whether that copy is still there for others to read')
+        for (const next of [4, 5]) {
+            await within(guide).findByText('Hint number ' + (next - 1))
+            fireEvent.click(screen.getByRole('button', {name: `Get a hint (${next} of 5)`}))
+        }
+        await within(guide).findByText('Hint number 5')
+        expect(guide.textContent).toContain('Note whether the leaked copy is still there for others to read')
         expect([...guide.querySelectorAll('dt')].map((term) => term.textContent))
             .toEqual(['A Kubernetes service', 'A service on edge-01', 'A CI pipeline'])
         for (const command of ['systemctl cat SERVICE@ENV', 'sudoedit FILE', 'sudo systemctl restart SERVICE@ENV',
@@ -264,7 +276,7 @@ describe('room', () => {
 
     it('starts a new scenario and clears the hints', async () => {
         render(<RoomApp/>)
-        fireEvent.click(await screen.findByRole('button', {name: 'Get a hint (1 of 3)'}))
+        fireEvent.click(await screen.findByRole('button', {name: 'Get a hint (1 of 5)'}))
         expect(await screen.findByText('Hint number 1')).toBeInTheDocument()
         fireEvent.click(screen.getByRole('button', {name: 'Start a new scenario'}))
         const dialog = screen.getByRole('dialog')

@@ -57,6 +57,9 @@ def test_acts_only_on_the_identity_the_gateway_forwards(business, capsys):
     audit = [line for line in lines if line["stream"] == "platform-audit"]
     export = next(line for line in audit if line["event"] == "tenant_export" and line["outcome"] == "success")
     assert export["principal_id"] == "p1" and export["tenant_id"] == "t1" and export["row_count"] == 50000
+    assert export["message"] == "p1 exported 50000 rows from t1"
+    assert "p1 was denied an export from t1" in [line["message"] for line in audit]
+    assert "p1 placed a $10.00 order for t2" in [line["message"] for line in audit]
     assert all("credential_id" not in line for line in lines)
     with psycopg.connect(dsn) as conn:
         assert conn.execute("SELECT count(*) FROM audit_events WHERE outcome='denied'").fetchone()[0] == 2

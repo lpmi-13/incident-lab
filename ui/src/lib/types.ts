@@ -113,11 +113,15 @@ export interface DebriefAction extends DebriefKey {
     on_compromised_key: boolean
 }
 
+/** The detail the report gave: an account ID, an export or credit ID, a time or a size. */
+export type Clue = 'account' | 'object' | 'time' | 'size' | 'account_time'
+
 export interface Debrief {
     outcome: Outcome
     template: 'support_export' | 'worker_bundle' | 'release_trace'
     seed: string
     env: Env
+    clue: Clue
     compromised_keys: DebriefKey[]
     actions: DebriefAction[]
     disruption: OutageDetail[]
@@ -137,7 +141,7 @@ export interface RoomStatus {
     incident_at: string | null
     logs_ready: boolean
     notice: Notice | null
-    lead: {instruction: string; query: string}
+    lead: {query: string}
     rules: string[]
     /** The platform CI's repository, when the lab runs one. */
     ci_url: string | null
