@@ -299,6 +299,7 @@ def test_console_lists_hashes_and_acts_as_the_learner(tmp_path, monkeypatch):
     monkeypatch.setattr("lab.controller.call", fake_key_service(controller, rows, calls))
     (tmp_path / "ui" / "assets").mkdir(parents=True)
     (tmp_path / "ui" / "index.html").write_text("<title>Key console</title>")
+    (tmp_path / "ui" / "favicon.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
     (tmp_path / "ui" / "assets" / "index-Ab12.js").write_text("console.log(1)")
     RoomHandler.controller = controller
     RoomHandler.ui_dir = str(tmp_path / "ui")
@@ -351,6 +352,9 @@ def test_console_lists_hashes_and_acts_as_the_learner(tmp_path, monkeypatch):
             assert "Key console" in response.read().decode()
         with urlopen(room_url + "/assets/index-Ab12.js") as response:
             assert response.headers["Content-Type"].startswith("application/javascript")
+        with urlopen(room_url + "/favicon.svg") as response:
+            assert response.headers["Content-Type"] == "image/svg+xml"
+            assert response.read().startswith(b"<svg")
         for path in ("/assets/../private.json", "/assets/%2e%2e/private.json", "/assets/missing.js"):
             with pytest.raises(HTTPError) as error:
                 urlopen(room_url + path)

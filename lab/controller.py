@@ -1432,6 +1432,8 @@ class Handler(BaseHTTPRequestHandler):
         page = self.path.split("?", 1)[0]
         if page in ("/", "/room", "/console", "/console/") or page.startswith("/console/"):
             return self.ui_file("index.html")
+        if page == "/favicon.svg":
+            return self.ui_file("favicon.svg")
         match = re.fullmatch(r"/assets/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.[a-z0-9]+)", self.path)
         if match:
             return self.ui_file("assets/" + match.group(1))
