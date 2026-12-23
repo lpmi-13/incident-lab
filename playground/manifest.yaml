@@ -32,7 +32,7 @@
         ],
         "drives": [
           {
-            "source": "oci://ghcr.io/lpmi-13/incident-lab-edge-rootfs:v12@sha256:bd98b89f79e3e093ab44d4f0c9b681cc96d3381dfe3fcd66474ee586dbb0c57e",
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-edge-rootfs:v13@sha256:9761752b146b4b7092d263b1ebf653ba3f30fabe134806d0c6661dd4dd96cbe5",
             "mount": "/",
             "size": "8GiB"
           }
@@ -64,7 +64,7 @@
         ],
         "drives": [
           {
-            "source": "oci://ghcr.io/lpmi-13/incident-lab-app-server-rootfs:v12@sha256:8137231ab5fea14765489d6107557084b2645c84f5c664eb2e9299ca21fb0747",
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-app-server-rootfs:v13@sha256:609783e3e1473d222c9cdd0c2624c27dca55942c20b726c40e59237db39eda5a",
             "mount": "/",
             "size": "12GiB"
           }
@@ -96,7 +96,7 @@
         ],
         "drives": [
           {
-            "source": "oci://ghcr.io/lpmi-13/incident-lab-app-agent-rootfs:v12@sha256:cde6bbf8f82780dd585f53d563abda39962c42483b31fd4d16a93d0b04aa948d",
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-app-agent-rootfs:v13@sha256:06b6c0fc42482ae5471b941eefde0438423a6485a1953c8b54372ea95f594237",
             "mount": "/",
             "size": "12GiB"
           }
@@ -128,7 +128,7 @@
         ],
         "drives": [
           {
-            "source": "oci://ghcr.io/lpmi-13/incident-lab-data-rootfs:v12@sha256:12d4a91be32b4c52728f0acc5769628cb6c3a93bd65034ba8eab7679c80417ed",
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-data-rootfs:v13@sha256:12d4a91be32b4c52728f0acc5769628cb6c3a93bd65034ba8eab7679c80417ed",
             "mount": "/",
             "size": "8GiB"
           }
@@ -160,7 +160,7 @@
         ],
         "drives": [
           {
-            "source": "oci://ghcr.io/lpmi-13/incident-lab-ops-rootfs:v12@sha256:eff6f24d810a6225fa4b242ca290dfe1bf23ce4535e4319ccea4655e897326ec",
+            "source": "oci://ghcr.io/lpmi-13/incident-lab-ops-rootfs:v13@sha256:95de3ed70ba6703cf7ca1f32050be0e536aea3a2b42ae54e02bb4265ce3295cd",
             "mount": "/",
             "size": "12GiB"
           }
