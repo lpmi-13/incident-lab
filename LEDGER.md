@@ -325,7 +325,7 @@ Agreed with the user on 2026-12-23. This supersedes the 2026-12-14 decisions tha
 - **Room:** a map of how requests flow (`ui/src/room/SystemMap.tsx`), and new pivot, trace and fix hints.
 - **Renamed:** `lab/diagnostics.py` is `lab/edge_agent.py` (unit `incident-edge-agent`, `EDGE_AGENT_URL`); it only manages the daemon's files now. The template IDs, `worker_bundle` included, are unchanged.
 - Check: 122 Python tests with PostgreSQL, 26 UI tests, and the local stack for Support export (prod) and Release trace (test) all passed. The Room and console were checked in headless Chrome with stub data.
-- **Not yet checked live.** Both live probes were rewritten for key IDs but have only been compiled. The Kubernetes path, index readiness with two keys, and the renamed systemd unit need a published run. Nothing has been published: the manifest still pins v13.
+- The user committed this as `64b1c3c` and published it as v14. It passed its live check the same day (see the live validation history).
 
 ## Live validation history
 
@@ -686,6 +686,25 @@ Read-only preparation: `gh auth status` confirms the active GitHub account is `l
 - **Reset noise stays out of the index.** During a reset the old clients briefly send the previous scenario's keys (`NOT_FOUND`), and `/_verify` times out while `auth-api` restarts (503, one 499). These lines are in the raw `access.log`, with every earlier scenario's lines (the known gap). The new scenario's index had no rejected lines from the client nodes and no failed client lines; its only rejected gateway lines were the controller's deliberate noise from ops-01.
 - **Draws:** in 22 draws across the v9 and v10 runs, the templates came out 8 Support export, 8 Release trace and 6 Worker bundle, consistent with the uniform draw despite streaks.
 - **Not checked:** the iximiuz Room tab (queue item 1).
+
+### 2026-12-23 — v14 live check: key IDs in place of hashing
+
+- The local manifest and the remote playground pin the same five v14 digests, and every digest pulls anonymously. Fresh free-tier run `6b2c54ab93e40303ba8ace65`; `labctl playground start` returned in about 2.5 minutes.
+- **Boot passed:** all seven preflight checks green, `incident-edge-agent` active and the old unit gone, `/diagnostics/` 404 on both listeners. The raw gateway log and the index hold no part of a key. Every accepted request has a `key_id`; unknown keys show `-`.
+- **Scenarios** (`tools/live_console_probe.py`; each target was found from the attacker's source and its `key_id`, with its own client seen using it from elsewhere):
+
+  | # | Scenario | Mode | Result |
+  |---|---|---|---|
+  | 1 | Support export, prod | resolve | resolved in 30.3 s |
+  | 2 | Worker bundle, prod, one key | resolve | resolved in 35.2 s |
+  | 3 | Release trace, test | resolve | resolved in 112.4 s (waits for a pipeline run) |
+  | 4 | Release trace, test | wrong-key | failed as expected after 4.1 s |
+  | 5 | Worker bundle, test, **two keys** | resolve | both keys found from one source, resolved in 36.6 s |
+  | 6 | Release trace, prod | outage | failed as expected after 90.2 s, one rejected run |
+
+  No resolved run had any disruption. All five resets passed `tools/live_new_scenario_probe.py` (provisioned in 20–26 s, incident ready in 28–32 s).
+- **Browser:** the live Room and key console rendered through a port-forward, diagram included.
+- **Not checked:** the iximiuz Room tab itself (queue item 1).
 
 ## Redesign plan (agreed with the user on 2026-12-14; phases 1–6 built, passed live as v9)
 
